@@ -5,9 +5,12 @@ import math
 import random
 import re
 import numpy as np
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from src.db.db import SessionLocal
 from src.domains.core_domain import BibliographicResource
+from src.repositories.eager_loading import root_resource_options
 from src.repositories.knowledge_repository import (
     KnowledgeRepository,
     compute_text_hash,
@@ -329,8 +332,17 @@ class KnowledgeService:
             session.commit()
             return clusters_payload
 
-    def get_graph_data(self, min_similarity: float = 0.15) -> dict[str, object]:
-        """Gera o payload JSON contendo exclusivamente nós de Obras elegíveis e suas afinidades."""
+    def get_graph_data(
+        self,
+        min_similarity: float = 0.15,
+        max_links_per_node: int = 8,
+    ) -> dict[str, object]:
+        """Gera o payload JSON contendo exclusivamente nós de Obras elegíveis e suas afinidades.
+
+        A similaridade é calculada uma única vez com a matriz ``V @ V.T`` e cada
+        nó guarda apenas as ``max_links_per_node`` arestas mais fortes, o que
+        mantém o payload linear no tamanho do acervo em vez de quadrático.
+        """
         with SessionLocal() as session:
             repo = KnowledgeRepository(session)
             work_embeddings = repo.list_embeddings('work')
@@ -351,12 +363,31 @@ class KnowledgeService:
                 for item in c.items:
                     item_cluster_map[(item.entity_type, item.entity_id)] = (c.id, c.name, c.color)
 
+            # Carrega todas as obras do grafo em lote: uma consulta resolve
+            # obras específicas, autores e fragmentos, evitando um ``session.get``
+            # por embedding e os lazy loads de autores/fragmentos.
+            works: dict[int, BibliographicResource] = {}
+            embedding_ids = [emb.entity_id for emb in work_embeddings]
+            if embedding_ids:
+                stmt = (
+                    select(BibliographicResource)
+                    .where(BibliographicResource.id.in_(embedding_ids))
+                    .options(
+                        *root_resource_options(),
+                        selectinload(BibliographicResource.fragments),
+                    )
+                )
+                works = {
+                    work.id: work
+                    for work in session.scalars(stmt).unique()
+                }
+
             # Construção dos nós do grafo: APENAS Obras elegíveis
             nodes: list[dict[str, object]] = []
             emb_vectors: list[tuple[str, np.ndarray]] = []
 
             for emb in work_embeddings:
-                work = session.get(BibliographicResource, emb.entity_id)
+                work = works.get(emb.entity_id)
                 if work is None or is_magazine_resource(work):
                     continue
 
@@ -400,23 +431,46 @@ class KnowledgeService:
             links: list[dict[str, object]] = []
             seen_edges: set[tuple[str, str]] = set()
 
-            # 1. Arestas semânticas calculadas entre obras
-            for i in range(len(emb_vectors)):
-                src_id, src_vec = emb_vectors[i]
-                for j in range(i + 1, len(emb_vectors)):
-                    tgt_id, tgt_vec = emb_vectors[j]
-                    sim = cosine_similarity(src_vec, tgt_vec)
-                    if sim >= min_similarity:
-                        seen_edges.add((src_id, tgt_id))
-                        seen_edges.add((tgt_id, src_id))
-                        links.append({
-                            'source': src_id,
-                            'target': tgt_id,
-                            'value': round(sim, 3),
-                            'weight': round(sim, 3),
-                            'relation': 'semantic',
-                            'note': f'Afinidade Semântica: {int(sim * 100)}%',
-                        })
+            # 1. Arestas semânticas: matriz de similaridade em blocos, top-k por nó
+            if emb_vectors and max_links_per_node > 0:
+                matrix = np.vstack([vec for _, vec in emb_vectors])
+                norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+                norms[norms == 0] = 1.0
+                matrix = matrix / norms
+
+                k = max_links_per_node
+                block_size = 512
+                candidate_edges: dict[tuple[int, int], float] = {}
+
+                for start in range(0, len(matrix), block_size):
+                    block = matrix[start:start + block_size] @ matrix.T
+                    for offset, row in enumerate(block):
+                        idx = start + offset
+                        row[idx] = -1.0
+                        neighbors = np.flatnonzero(row >= min_similarity)
+                        if neighbors.size == 0:
+                            continue
+                        if neighbors.size > k:
+                            strongest = np.argpartition(row[neighbors], -k)[-k:]
+                            neighbors = neighbors[strongest]
+                        for neighbor in neighbors:
+                            j = int(neighbor)
+                            a, b = (idx, j) if idx < j else (j, idx)
+                            candidate_edges[(a, b)] = float(row[j])
+
+                for (a, b), sim in sorted(candidate_edges.items()):
+                    src_id = emb_vectors[a][0]
+                    tgt_id = emb_vectors[b][0]
+                    seen_edges.add((src_id, tgt_id))
+                    seen_edges.add((tgt_id, src_id))
+                    links.append({
+                        'source': src_id,
+                        'target': tgt_id,
+                        'value': round(sim, 3),
+                        'weight': round(sim, 3),
+                        'relation': 'semantic',
+                        'note': f'Afinidade Semântica: {int(sim * 100)}%',
+                    })
 
             # 2. Arestas explícitas curadas (se ambas as pontas forem obras visíveis)
             valid_node_ids = {n['id'] for n in nodes}

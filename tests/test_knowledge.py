@@ -232,6 +232,44 @@ def test_knowledge_service_graph_and_resonances(memory_db, monkeypatch):
     assert work_frags[0]["location"] == "página 82"
 
 
+def test_graph_data_caps_semantic_edges_per_node(memory_db, monkeypatch):
+    """O grafo deve manter no máximo top-k arestas por nó, não n²/2."""
+    from collections import Counter
+    from contextlib import contextmanager
+    from src.services import knowledge_service as ks_module
+
+    @contextmanager
+    def mock_session_local():
+        yield memory_db
+
+    monkeypatch.setattr(ks_module, "SessionLocal", mock_session_local)
+
+    for _ in range(12):
+        res = BibliographicResource()
+        memory_db.add(res)
+        memory_db.flush()
+        memory_db.add(EditorialMonograph(
+            id=res.id,
+            bib_res_id=res.id,
+            title="Obra",
+            abstract="Ontologia da percepção corpórea e da consciência.",
+        ))
+    memory_db.commit()
+
+    service = KnowledgeService()
+    service.sync_pending_embeddings()
+
+    graph = service.get_graph_data(min_similarity=0.5, max_links_per_node=2)
+    links = graph["links"]
+
+    assert len(graph["nodes"]) == 12
+    assert 0 < len(links) <= 12 * 2
+    assert max(Counter(link["source"] for link in links).values()) <= 2
+    assert all(link["source"] != link["target"] for link in links)
+    assert len({(link["source"], link["target"]) for link in links}) == len(links)
+    assert all(link["value"] >= 0.5 for link in links)
+
+
 def test_core_controller_knowledge_mixin():
     """Valida a integração do KnowledgeControllerMixin com o CoreController."""
     from src.controllers.handlers import KnowledgeControllerMixin
