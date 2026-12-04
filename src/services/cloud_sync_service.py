@@ -306,6 +306,18 @@ class CloudSyncService:
             source.close()
         return backup_path
 
+    def _conflict_result(
+        self, message: str, details: dict[str, Any]
+    ) -> SyncResult:
+        """Create a local safety fork and a CONFLICT result."""
+        backup = self.create_conflict_backup()
+        return SyncResult(
+            status=SyncStatus.CONFLICT,
+            message=message,
+            conflict_backup_path=str(backup),
+            details=details,
+        )
+
     def get_current_schema_version(self) -> str:
         """Query the active Alembic revision from the local database."""
         try:
@@ -383,11 +395,46 @@ class CloudSyncService:
 
         return dest_path
 
+    def _preserve_remote_snapshot(
+        self,
+        remote_manifest_meta: dict[str, Any] | None,
+        remote_snapshot_meta: dict[str, Any] | None,
+        local_sha256: str,
+    ) -> Path | None:
+        """Download the remote snapshot before a force push, verifying its hash."""
+        if not remote_snapshot_meta:
+            return None
+
+        remote_sha256 = ""
+        if remote_manifest_meta:
+            manifest_path = self.sync_dir / "force_push_manifest.json"
+            self._download_appdata_file(remote_manifest_meta["id"], manifest_path)
+            remote_sha256 = str(
+                json.loads(manifest_path.read_text(encoding="utf-8")).get(
+                    "db_sha256", ""
+                )
+            )
+
+        preserved_path = self.sync_dir / "remote_snapshot_force_push.db.gz"
+        self._download_appdata_file(remote_snapshot_meta["id"], preserved_path)
+
+        if remote_sha256:
+            actual_sha256 = self.compute_sha256(preserved_path)
+            if actual_sha256 != remote_sha256 and actual_sha256 != local_sha256:
+                raise ValueError(
+                    "Remote snapshot checksum verification failed; "
+                    "force push aborted. Remote copy preserved at: "
+                    f"{preserved_path}"
+                )
+
+        return preserved_path
+
     def _get_last_synced_sha256(self) -> str | None:
         """Retrieve the SHA-256 hash recorded during the last successful sync."""
         marker = self.sync_dir / "last_synced_hash.txt"
         if marker.exists():
-            return marker.read_text(encoding="utf-8").strip()
+            value = marker.read_text(encoding="utf-8").strip()
+            return value or None
         return None
 
     def _set_last_synced_sha256(self, sha256_hash: str) -> None:
@@ -416,9 +463,41 @@ class CloudSyncService:
             local_gz, local_sha256 = self.create_local_snapshot()
             remote_manifest_meta = self._find_appdata_file(MANIFEST_FILE_NAME)
             remote_snapshot_meta = self._find_appdata_file(SNAPSHOT_FILE_NAME)
+            last_synced_sha256 = self._get_last_synced_sha256()
 
             # Scenario A: Initial cloud upload (remote is blank or force push requested)
             if not remote_manifest_meta or not remote_snapshot_meta or force_push:
+                if force_pull and not force_push:
+                    return SyncResult(
+                        status=SyncStatus.ERROR,
+                        message=(
+                            "Estado remoto incompleto; não é possível baixar com "
+                            "segurança. Use 'Manter Local' apenas se quiser "
+                            "substituir o estado remoto."
+                        ),
+                    )
+
+                if (
+                    not force_push
+                    and last_synced_sha256 is None
+                    and (remote_manifest_meta or remote_snapshot_meta)
+                ):
+                    # Estado remoto desconhecido: nunca sobrescrever sem escolha explícita.
+                    return self._conflict_result(
+                        (
+                            "A nuvem já possui um acervo e esta máquina ainda não "
+                            "sincronizou. Escolha manter a nuvem ou forçar o envio "
+                            "do estado local."
+                        ),
+                        {"local_sha256": local_sha256, "first_sync": True},
+                    )
+
+                preserved_remote: Path | None = None
+                if force_push:
+                    preserved_remote = self._preserve_remote_snapshot(
+                        remote_manifest_meta, remote_snapshot_meta, local_sha256
+                    )
+
                 manifest = self.build_manifest(local_sha256)
                 manifest_path = self.sync_dir / MANIFEST_FILE_NAME
                 manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -431,10 +510,19 @@ class CloudSyncService:
                 if sync_pdfs:
                     uploaded_pdfs, _ = self.sync_pdf_storage()
 
+                details = (
+                    {"preserved_remote_snapshot": str(preserved_remote)}
+                    if preserved_remote is not None
+                    else {}
+                )
+                message = "Initial database state successfully pushed to Google Drive."
+                if preserved_remote is not None:
+                    message += f" Remote snapshot preserved at: {preserved_remote}"
                 return SyncResult(
                     status=SyncStatus.SUCCESS,
-                    message="Initial database state successfully pushed to Google Drive.",
+                    message=message,
                     uploaded_pdfs=uploaded_pdfs,
+                    details=details,
                 )
 
             # Download and analyze remote manifest
@@ -444,10 +532,10 @@ class CloudSyncService:
             remote_sha256 = remote_manifest.get("db_sha256", "")
             remote_device = remote_manifest.get("device_id", "")
             local_device = self.get_device_id()
-            last_synced_sha256 = self._get_last_synced_sha256()
 
             # Scenario B: Hashes are identical
             if local_sha256 == remote_sha256 and not force_pull:
+                self._set_last_synced_sha256(local_sha256)
                 uploaded_pdfs, downloaded_pdfs = (0, 0)
                 if sync_pdfs:
                     uploaded_pdfs, downloaded_pdfs = self.sync_pdf_storage()
@@ -457,6 +545,22 @@ class CloudSyncService:
                     message="Database is already synchronized with Google Drive.",
                     uploaded_pdfs=uploaded_pdfs,
                     downloaded_pdfs=downloaded_pdfs,
+                )
+
+            # Sem marcador local não há como saber se o estado local divergiu:
+            # jamais sobrescrever a nuvem sem uma escolha explícita do usuário.
+            if last_synced_sha256 is None and not force_pull:
+                return self._conflict_result(
+                    (
+                        "Primeira sincronização nesta máquina: a nuvem possui um "
+                        "acervo existente. Escolha manter a nuvem ou forçar o envio "
+                        "do estado local."
+                    ),
+                    {
+                        "remote_manifest": remote_manifest,
+                        "local_sha256": local_sha256,
+                        "first_sync": True,
+                    },
                 )
 
             # Scenario C: Conflict / Divergence Detection
@@ -469,12 +573,12 @@ class CloudSyncService:
             )
 
             if is_divergent:
-                conflict_backup = self.create_conflict_backup()
-                return SyncResult(
-                    status=SyncStatus.CONFLICT,
-                    message="Conflict detected: cloud version has changes from another device.",
-                    conflict_backup_path=str(conflict_backup),
-                    details={"remote_manifest": remote_manifest, "local_sha256": local_sha256},
+                return self._conflict_result(
+                    "Conflict detected: cloud version has changes from another device.",
+                    {
+                        "remote_manifest": remote_manifest,
+                        "local_sha256": local_sha256,
+                    },
                 )
 
             # Scenario D: Pull remote changes (remote is ahead, or force pull requested)

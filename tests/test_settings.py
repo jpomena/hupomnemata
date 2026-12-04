@@ -594,6 +594,20 @@ def test_sync_conflict_modal_and_relative_time(test_config):
     cloud_btn.on_click(None)
     assert len(shown_dialogs) == 0
 
+    # 3. First-sync conflict must not claim the local machine has unsynced edits
+    first_sync_res = SyncResult(
+        status=SyncStatus.CONFLICT,
+        message="Primeira sincronização",
+        conflict_backup_path="/path/to/backup.db",
+        details={"first_sync": True},
+    )
+    composer._show_conflict_modal(first_sync_res, status_text, feedback_banner)
+    assert len(shown_dialogs) == 1
+    first_explanation = shown_dialogs[0].content.controls[0].value
+    assert "esta máquina ainda não sincronizou" in first_explanation
+    assert "também possui alterações locais" not in first_explanation
+    shown_dialogs.pop()
+
 
 def test_default_preferences_path_is_in_user_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv('HUPOMNEMATA_DATA_DIR', str(tmp_path / 'dados'))

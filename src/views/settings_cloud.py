@@ -60,18 +60,25 @@ class SettingsCloudMixin:
             return
 
         c = self.config
-        remote_manifest = (
-            res.details.get("remote_manifest", {})
+        details = (
+            res.details
             if hasattr(res, "details") and isinstance(res.details, dict)
             else {}
         )
+        remote_manifest = details.get("remote_manifest", {})
         timestamp_utc = remote_manifest.get("timestamp_utc")
         rel_time = self._format_relative_time(timestamp_utc)
 
-        explanatory_text = (
-            f"A nuvem possui alterações gravadas {rel_time} por outra estação, "
-            "enquanto esta máquina também possui alterações locais não sincronizadas."
-        )
+        if details.get("first_sync"):
+            explanatory_text = (
+                "A nuvem já possui um acervo e esta máquina ainda não sincronizou. "
+                "Escolha qual estado deseja manter."
+            )
+        else:
+            explanatory_text = (
+                f"A nuvem possui alterações gravadas {rel_time} por outra estação, "
+                "enquanto esta máquina também possui alterações locais não sincronizadas."
+            )
         reassurance_text = "Uma cópia fria de segurança da base local foi preservada em disco."
 
         modal_ref: list[ft.AlertDialog | None] = [None]
