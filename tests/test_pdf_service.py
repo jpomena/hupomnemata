@@ -567,8 +567,12 @@ def test_pdf_reader_hold_and_drag_gesture_pan(
         assert isinstance(view.selection_container, ft.Container)
         assert view.selection_container.content is view.selection_area
         assert view.selection_container.visible is True
+        assert view.selection_container.left is not None
+        assert view.selection_container.top is not None
+        assert view.selection_container.width is not None
         assert view.selection_container.left >= 0
         assert view.selection_container.top >= 0
+        assert view.selection_container.height is not None
         assert view.selection_container.width > 0
         assert view.selection_container.height > 0
 
@@ -1472,7 +1476,9 @@ def test_attach_pdf_keeps_old_file_when_commit_fails(
 
     # O vínculo antigo continua íntegro e a cópia nova não ficou órfã.
     assert old_path.exists()
-    assert service.get_pdf_info(test_resource)['pdf_absolute_path'] == str(old_path)
+    info = service.get_pdf_info(test_resource)
+    assert info is not None
+    assert info['pdf_absolute_path'] == str(old_path)
     assert {p.name for p in service.storage_dir.iterdir()} == {old_path.name}
 
     # Reanexar o mesmo conteúdo grava no próprio arquivo: a falha não pode apagá-lo.
