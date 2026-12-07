@@ -73,6 +73,7 @@ class ViewFactory:
             on_reset_settings=c.on_reset_settings or (lambda: None),
             cloud_sync_service=getattr(c, "cloud_sync_service", None),
             page=getattr(c, "page", None),
+            on_data_changed=getattr(c, "on_data_changed", None),
         ).compose()
 
     def nous(self) -> ft.Control:

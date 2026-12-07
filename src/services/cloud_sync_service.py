@@ -8,10 +8,8 @@ import gzip
 import hashlib
 import json
 import logging
-import os
 import shutil
 import sqlite3
-import sys
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -30,11 +28,6 @@ from src.configs.settings import CONFIG_DIR
 from src.db.db import DATABASE_PATH, apply_migrations
 from src.services.secret_store import FileBackend, SecretStore
 from src.utils.error_log import log_exception
-
-if getattr(sys, "frozen", False):
-    _BASE_DIR = Path(sys.executable).parent
-else:
-    _BASE_DIR = Path(__file__).resolve().parents[2]
 
 SCOPES = ["https://www.googleapis.com/auth/drive.appdata"]
 SNAPSHOT_FILE_NAME = "snapshot.db.gz"
@@ -274,14 +267,19 @@ class CloudSyncService:
         # Preserva o estado atual antes de substituir (rollback primário).
         self.create_conflict_backup()
 
-        # Dispose do pool e remoção dos sidecars WAL antes da troca atômica.
+        # Restaura no banco vivo via backup API: processa handles abertos em
+        # outros processos (leitor de PDF) sem trocar inodo nem apagar sidecars.
         from src.db import db as db_module
         db_module.engine.dispose()
-        for suffix in ('-wal', '-shm'):
-            sidecar = Path(str(self.db_path) + suffix)
-            if sidecar.exists():
-                sidecar.unlink()
-        os.replace(temp_restored, self.db_path)
+        source = sqlite3.connect(str(temp_restored))
+        destination = sqlite3.connect(str(self.db_path))
+        try:
+            with destination:
+                source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+            temp_restored.unlink(missing_ok=True)
 
         # Execute Alembic migrations to ensure schema parity if remote was newer
         apply_migrations()

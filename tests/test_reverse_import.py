@@ -219,15 +219,15 @@ def test_sanitize_work_metadata_all_types(clean_db):
     # 3. Monografia acadêmica (tese/dissertação)
     acad = sanitize_work_metadata(base, "academic_monograph")
     assert acad["work_type"] == "academic_monograph"
-    assert acad["thesis_type"] == "Dissertação"
+    assert acad["thesis_type"] == "[s.n.]"
     assert acad["defense_year"] == 2021
-    assert acad["page_quantity"] == 100
+    assert acad["page_quantity"] == 0
 
     # 4. Trabalho em anais
     proc = sanitize_work_metadata(base, "monographic_proceedings")
     assert proc["work_type"] == "monographic_proceedings"
     assert proc["event_year"] == 2021
-    assert "Anais do Ensaio sobre a Razão" in proc["event_name"]
+    assert proc["event_name"] == "[s.n.]"
 
     # 5. Artigo de jornal (data DD/MM/AAAA)
     news = sanitize_work_metadata(base, "newspaper_article")
@@ -239,7 +239,106 @@ def test_sanitize_work_metadata_all_types(clean_db):
     stat = sanitize_work_metadata(base, "statute")
     assert stat["work_type"] == "statute"
     assert stat["promulgation_date"] == "01/01/2021"
-    assert stat["publication_media"] == "Diário Oficial"
+    assert stat["publication_media"] == "[s.n.]"
+
+
+def test_sanitize_missing_metadata_uses_placeholders(clean_db):
+    """Campos ausentes não podem virar dados concretos inventados."""
+    meta = {"title": "Referência sem dados completos"}
+
+    acad = sanitize_work_metadata(meta, "academic_monograph")
+    assert acad["date_anchor"] == ""
+    assert acad["date_precision"] == "Data desconhecida"
+    assert acad["thesis_type"] == "[s.n.]"
+    assert acad["education_level"] == "[s.n.]"
+    assert acad["course"] == "[s.n.]"
+    assert acad["faculty"] == "[s.n.]"
+    assert acad["defense_year"] == 0
+    assert acad["page_quantity"] == 0
+
+    statute = sanitize_work_metadata(meta, "statute")
+    assert statute["publication_place"] == "[s.l.]"
+    assert statute["publication_media"] == "[s.n.]"
+    assert statute["date_anchor"] == ""
+    assert statute["promulgation_date"] == ""
+    assert statute["date_precision"] == "Data desconhecida"
+
+    caselaw = sanitize_work_metadata(meta, "caselaw")
+    assert caselaw["publication_place"] == "[s.l.]"
+    assert caselaw["publication_media"] == "[s.n.]"
+    assert caselaw["decision_type"] == "[s.n.]"
+    assert "panel" not in caselaw
+    assert "region" not in caselaw
+    assert caselaw["date_anchor"] == ""
+    assert caselaw["decision_date"] == ""
+    assert caselaw["date_precision"] == "Data desconhecida"
+
+
+def test_sanitize_journal_article_without_journal_creates_no_magazine(clean_db):
+    """Artigo sem periódico não deve inventar uma revista "[s.n.]" como obra-pai."""
+    from sqlalchemy import func, select
+
+    from src.db.db import SessionLocal
+    from src.domains.periodicals import Magazine
+
+    san = sanitize_work_metadata({"title": "Artigo sem periódico"}, "journal_article")
+
+    assert san["journal_title"] == ""
+    assert "parent_bibliographic_resource_id" not in san
+    with SessionLocal() as session:
+        assert session.scalar(select(func.count()).select_from(Magazine)) == 0
+
+
+def test_save_all_skips_work_with_zero_placeholders(clean_db):
+    """A importação não persiste zeros de placeholder: lista o item como erro."""
+    dialog = object.__new__(ReverseImportModalDialog)
+    dialog.items = [{
+        "selected": True,
+        "success": True,
+        "work_type": "academic_monograph",
+        "metadata": {
+            "title": "Tese sem páginas",
+            "date_anchor": "2021",
+        },
+    }]
+    dialog.form_service = WorkFormService()
+    dialog.work_service = WorkService()
+    dialog.close = MagicMock()
+    dialog.on_success = MagicMock()
+
+    dialog._on_save_all_clicked()
+
+    dialog.on_success.assert_called_once_with(0)
+    assert WorkService().list_works() == []
+
+
+def test_nous_extract_without_date_does_not_invent_year():
+    settings_mock = MagicMock(spec=SettingsService)
+    settings_obj = MagicMock()
+    settings_obj.gemini_api_key = "AIzaSyTestKey123"
+    settings_mock.load_settings.return_value = settings_obj
+
+    service = NousAIService(settings_service=settings_mock)
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [{"text": '{"title": "Documento sem data"}'}]
+                }
+            }
+        ]
+    }
+
+    with patch("httpx.Client.post", return_value=mock_response):
+        ok, meta, _ = service.extract_reference_metadata(
+            "DOCUMENTO sem data. [s.l.]: [s.n.]."
+        )
+
+    assert ok
+    assert "date_anchor" not in meta
+    assert meta["date_precision"] == "Data desconhecida"
 
 
 def test_work_type_changes_batch_and_individual(clean_db, view_config):
@@ -313,6 +412,8 @@ def test_work_type_changes_batch_and_individual(clean_db, view_config):
         "date_anchor": "2022",
         "publisher": "Vozes",
         "publication_place": "Rio de Janeiro",
+        "page_quantity": 120,
+        "defense_year": 2022,
         "work_type": "academic_monograph",
     }
     dialog.items[1]["success"] = True

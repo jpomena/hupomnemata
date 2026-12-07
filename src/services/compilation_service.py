@@ -12,6 +12,14 @@ class CompilationService:
         with SessionLocal() as session:
             return CompilationRepository(session).list_compilations()
 
+    def list_summaries(self) -> list[tuple[int, str]]:
+        with SessionLocal() as session:
+            return CompilationRepository(session).list_summaries()
+
+    def list_work_links(self) -> dict[int, list[tuple[int, str]]]:
+        with SessionLocal() as session:
+            return CompilationRepository(session).list_work_links()
+
     def create(self, payload: CompilationPayload) -> int:
         with SessionLocal() as session:
             return CompilationRepository(session).create(payload)

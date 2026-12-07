@@ -1,5 +1,7 @@
 """Testes unitários para o módulo de conhecimento e Estruturas de Saber."""
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 from src.db.sqlite_runtime import create_sqlite_engine
@@ -34,6 +36,35 @@ def memory_db():
     session = Session()
     yield session
     session.close()
+
+
+def test_graph_export_writes_to_user_data_dir(tmp_path, monkeypatch):
+    """A exportação D3.js não deve gravar no diretório de trabalho."""
+    import src.views.knowledge.knowledge_composer as composer_module
+
+    monkeypatch.setattr(
+        composer_module,
+        "resolve_data_dir",
+        lambda: tmp_path / "dados",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    composer = composer_module.KnowledgeComposer.__new__(
+        composer_module.KnowledgeComposer
+    )
+    composer.graph_data = {"nodes": [], "links": [], "clusters": []}
+    composer.current_theme_mode = "dark"
+    composer.scale = 1.0
+    composer.page = None
+
+    with patch.object(
+        composer_module, "generate_graph_html", return_value="<html></html>"
+    ), patch("webbrowser.open", return_value=True):
+        composer._handle_open_browser_graph(None)
+
+    exported = tmp_path / "dados" / "exports" / "knowledge_mesh.html"
+    assert exported.read_text(encoding="utf-8") == "<html></html>"
+    assert not (tmp_path / "data").exists()
 
 
 def test_vector_serialization_and_similarity():
@@ -109,6 +140,56 @@ def test_knowledge_repository(memory_db):
     links = repo.list_links()
     assert len(links) == 1
     assert links[0].note == "Ponte de teste"
+
+
+def test_sync_pending_embeddings_uses_single_embedding_query(memory_db, monkeypatch):
+    """Sincronizar não pode fazer uma consulta a knowledge_embeddings por linha."""
+    from contextlib import contextmanager
+    from sqlalchemy import event
+    from src.services import knowledge_service as ks_module
+
+    @contextmanager
+    def mock_session_local():
+        yield memory_db
+
+    monkeypatch.setattr(ks_module, "SessionLocal", mock_session_local)
+
+    for i in range(2):
+        res = BibliographicResource()
+        memory_db.add(res)
+        memory_db.flush()
+        memory_db.add(EditorialMonograph(
+            id=res.id,
+            bib_res_id=res.id,
+            title=f"Obra {i}",
+            abstract="Sobre a ontologia da percepção e da consciência.",
+        ))
+        memory_db.add_all([
+            Fragment(excerpt=f"Fragmento {i}-{j}", fragment_type="quote", bib_res_id=res.id)
+            for j in range(3)
+        ])
+    memory_db.commit()
+
+    statements = []
+
+    def _capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = memory_db.get_bind()
+    event.listen(engine, "before_cursor_execute", _capture)
+    try:
+        assert KnowledgeService().sync_pending_embeddings() == 8
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    embedding_selects = [
+        s for s in statements
+        if s.lstrip().upper().startswith("SELECT") and "knowledge_embeddings" in s
+    ]
+    assert len(embedding_selects) == 1
+
+    # A segunda passada compara em memória e não regrava nada.
+    assert KnowledgeService().sync_pending_embeddings() == 0
 
 
 def test_generate_graph_html():

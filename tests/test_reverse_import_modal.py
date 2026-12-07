@@ -162,7 +162,7 @@ def test_sanitize_caselaw_full_date_and_attributes(clean_db):
     assert san["case_number"] == "RE 583.955"
     assert san["rapporteur"] == "Min. Gilmar Mendes"
     assert san["publication_media"] == "DJe"
-    assert san["publication_place"] == "Brasília"
+    assert san["publication_place"] == "[s.l.]"
     # Crítico para WorkFormService: deve ser DD/MM/AAAA completo
     assert san["date_anchor"] == "15/03/2021"
     assert san["decision_date"] == "15/03/2021"
@@ -195,7 +195,7 @@ def test_sanitize_statute_full_date_and_attributes(clean_db):
     assert san["promulgation_date"] == "10/01/2002"
     assert san["date_anchor"] == "10/01/2002"
     assert san["publication_media"] == "Diário Oficial da União"
-    assert san["publication_place"] == "Brasília"
+    assert san["publication_place"] == "[s.l.]"
 
     # Testa persistência no banco
     form_service = WorkFormService()

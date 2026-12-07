@@ -77,20 +77,29 @@ class WorkService:
             self.work_model_for(work_type) if work_type is not None else None
         )
         with SessionLocal() as session:
-            resources = WorkRepository(session, self.normalizer).search_works(
+            return WorkRepository(session, self.normalizer).search_works(
                 query,
                 work_model=work_model,
                 include_partial=include_partial,
             )
-        return [
-            (resource.id, resource.specific_work.title)
-            for resource in resources
-            if resource.specific_work is not None
-        ]
+
+    def search_palette_works(
+        self,
+        query: str,
+        limit: int = 10,
+    ) -> list[BibliographicResource]:
+        with SessionLocal() as session:
+            return WorkRepository(
+                session, self.normalizer
+            ).search_palette_works(query, limit=limit)
 
     def list_works(self):
         with SessionLocal() as session:
             return WorkRepository(session, self.normalizer).list_works()
+
+    def count_works(self) -> int:
+        with SessionLocal() as session:
+            return WorkRepository(session, self.normalizer).count_works()
 
     def get_work_title(self, resource_id: int) -> str | None:
         with SessionLocal() as session:

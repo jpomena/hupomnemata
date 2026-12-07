@@ -1,5 +1,3 @@
-from typing import Any
-
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -19,6 +17,7 @@ from src.domains import (
     CompilationWork,
     Fragment,
 )
+from src.repositories.eager_loading import related_resource_options
 from src.repositories.fragment_repository import FragmentRepository
 from src.utils.abnt import ABNTUtils
 
@@ -28,11 +27,14 @@ class CompilationRepository:
         self.session = session
 
     def list_compilations(self) -> list[CompilationRecord]:
+        items_path = selectinload(Compilation.items)
+        resource_path = items_path.selectinload(
+            CompilationWork.bibliographic_resource
+        )
         compilations = self.session.scalars(
             select(Compilation)
             .options(
-                selectinload(Compilation.items)
-                .selectinload(CompilationWork.bibliographic_resource),
+                *related_resource_options(resource_path),
                 selectinload(Compilation.fragment_items),
                 selectinload(Compilation.sections),
             )
@@ -111,12 +113,12 @@ class CompilationRepository:
                     'title': work.title,
                     'position': item.position,
                     'fragments': work_fragments,
-                    'authors': self._authors_line(
-                        item.bibliographic_resource
+                    'authors': ABNTUtils.author_names(
+                        item.bibliographic_resource.authors
                     ),
                     'display_year': getattr(work, 'display_year', '[s.d.]') or '[s.d.]',
-                    'citation_author': self._citation_author(
-                        item.bibliographic_resource, work
+                    'citation_author': ABNTUtils.citation_author(
+                        item.bibliographic_resource.authors, work
                     ),
                     'work_type': getattr(
                         work, 'work_type', getattr(item.bibliographic_resource, 'type', '')
@@ -142,62 +144,35 @@ class CompilationRepository:
             })
         return records
 
-    @staticmethod
-    def _authors_line(resource: BibliographicResource) -> str:
-        names = []
-        for author in getattr(resource, 'authors', None) or []:
-            if author.corporation:
-                names.append(author.given_names)
-            else:
-                names.append(
-                    ' '.join(filter(None, (author.given_names, author.last_name)))
-                )
-        return ', '.join(name for name in names if name)
-
-    @staticmethod
-    def _citation_name(value: str) -> str:
-        value = value.strip()
-        if not value:
-            return value
-        return value[0].upper() + value[1:].lower()
-
-    @classmethod
-    def _citation_author(
-        cls,
-        resource: BibliographicResource,
-        work: Any,
-    ) -> str:
-        authors = getattr(resource, 'authors', None) or []
-        citation_author = '; '.join(
-            (
-                cls._citation_name(author.last_name)
-                if not author.corporation
-                else (
-                    cls._citation_name(
-                        author.jurisdiction.given_names
-                    )
-                    + '. '
-                    + cls._citation_name(author.given_names)
-                    if getattr(author, 'jurisdiction', None) is not None
-                    else (
-                        cls._citation_name(author.corporation_acronym)
-                        if getattr(author, 'corporation_acronym', None)
-                        else cls._citation_name(author.given_names)
-                    )
-                )
-            )
-            for author in authors
+    def list_summaries(self) -> list[tuple[int, str]]:
+        rows = self.session.execute(
+            select(Compilation.id, Compilation.name)
+            .order_by(Compilation.name.collate('NOCASE'), Compilation.id)
         )
-        if not citation_author and work is not None:
-            citation_author = ABNTUtils.format_title_without_author(
-                work.title,
-                preserve_title_spelling=getattr(
-                    work, 'preserve_title_spelling', False
-                ),
+        return [(compilation_id, name) for compilation_id, name in rows]
+
+    def list_work_links(self) -> dict[int, list[tuple[int, str]]]:
+        rows = self.session.execute(
+            select(
+                CompilationWork.bib_res_id,
+                Compilation.id,
+                Compilation.name,
             )
-            if not getattr(work, 'preserve_title_spelling', False):
-                citation_author = cls._citation_name(citation_author)
-        return citation_author
+            .join(
+                Compilation,
+                Compilation.id == CompilationWork.compilation_id,
+            )
+            .order_by(
+                Compilation.name.collate('NOCASE'),
+                Compilation.id,
+            )
+        )
+        links: dict[int, list[tuple[int, str]]] = {}
+        for bib_res_id, compilation_id, name in rows:
+            links.setdefault(bib_res_id, []).append(
+                (compilation_id, name)
+            )
+        return links
 
     def create(self, payload: CompilationPayload) -> int:
         name, description = self._validated_values(payload)

@@ -653,7 +653,12 @@ def _backup_dir_for(eng) -> Path:
     return BACKUP_DIR
 
 
-def init_db(target_engine=None):
+def init_db(target_engine=None, audit=True):
+    """Migra o banco e, quando `audit`, audita a integridade referencial.
+
+    Processos satélites (ex.: leitor de PDF) usam `audit=False`: a auditoria
+    global é responsabilidade do processo principal.
+    """
     global _initialized_engine
     eng = target_engine or engine
     _import_domain_models()
@@ -669,11 +674,12 @@ def init_db(target_engine=None):
         apply_migrations(eng)
 
     # A auditoria só faz sentido com o esquema já reconciliado no head.
-    integrity = ensure_referential_integrity(eng, _backup_dir_for(eng))
-    if integrity['violations'] or integrity['purged_derived']:
-        logging.getLogger('hupomnemata.db').warning(
-            'Reparos de integridade referencial aplicados: %s', integrity
-        )
+    if audit:
+        integrity = ensure_referential_integrity(eng, _backup_dir_for(eng))
+        if integrity['violations'] or integrity['purged_derived']:
+            logging.getLogger('hupomnemata.db').warning(
+                'Reparos de integridade referencial aplicados: %s', integrity
+            )
 
     _initialized_engine = eng
 

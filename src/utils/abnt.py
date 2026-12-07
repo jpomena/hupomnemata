@@ -46,6 +46,80 @@ class ABNTUtils:
         return '; '.join(authors_strs)
 
     @staticmethod
+    def citation_name(value: str | None) -> str:
+        '''Normaliza um nome para citação: "SILVA" -> "Silva".'''
+        value = (value or '').strip()
+        if not value:
+            return ''
+        return value[0].upper() + value[1:].lower()
+
+    @staticmethod
+    def citation_author(
+        authors: Iterable['Author'],
+        work: 'BibliographicResource | None' = None,
+    ) -> str:
+        '''Autoria abreviada para citações: Silva; IBGE; Brasil. Ministério.
+
+        Sem autoria, recorre ao título da obra (formato ABNT de entrada).
+        '''
+        names: list[str] = []
+        for author in authors or []:
+            if not author.corporation:
+                names.append(ABNTUtils.citation_name(author.last_name))
+                continue
+            if (author.acronym or '').strip():
+                names.append(author.acronym.strip())
+                continue
+            legal = ABNTUtils.citation_name(author.given_names)
+            if author.jurisdiction is not None:
+                place = ABNTUtils.citation_name(
+                    author.jurisdiction.given_names
+                )
+                legal = f'{place}. {legal}' if legal else place
+            names.append(legal)
+
+        citation = '; '.join(name for name in names if name)
+        if citation or work is None:
+            return citation
+
+        title = ABNTUtils.format_title_without_author(
+            work.title,
+            preserve_title_spelling=work.preserve_title_spelling,
+        )
+        return (
+            title if work.preserve_title_spelling
+            else ABNTUtils.citation_name(title)
+        )
+
+    @staticmethod
+    def author_names(authors: Iterable['Author']) -> str:
+        '''Autoria por extenso para exibição em tabelas e listas.'''
+        names: list[str] = []
+        for author in authors or []:
+            if author.corporation:
+                legal = (
+                    author.acronym
+                    or author.given_names
+                    or author.last_name
+                    or ''
+                ).strip()
+                if author.jurisdiction is not None and not author.acronym:
+                    place = (
+                        author.jurisdiction.given_names
+                        or author.jurisdiction.last_name
+                        or ''
+                    ).strip()
+                    if place and place != legal:
+                        legal = f'{place}. {legal}' if legal else place
+                if legal:
+                    names.append(legal)
+                continue
+            full = f'{author.given_names or ""} {author.last_name or ""}'.strip()
+            if full:
+                names.append(full)
+        return ', '.join(names)
+
+    @staticmethod
     def format_title_without_author(
         title: str,
         preserve_title_spelling: bool = False,

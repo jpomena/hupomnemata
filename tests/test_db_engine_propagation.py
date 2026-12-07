@@ -70,6 +70,23 @@ def test_legacy_helpers_never_touch_global_engine(helper, monkeypatch):
         global_engine.dispose()
 
 
+def test_init_db_can_skip_audit(monkeypatch):
+    engine = _memory_engine()
+    monkeypatch.setattr(db_module, '_initialized_engine', None)
+    audited = []
+    monkeypatch.setattr(
+        db_module, 'ensure_referential_integrity',
+        lambda *args, **kwargs: audited.append(args) or {'violations': 0},
+    )
+
+    try:
+        init_db(engine, audit=False)
+        assert 'bibliographic_resources' in inspect(engine).get_table_names()
+        assert audited == []
+    finally:
+        engine.dispose()
+
+
 def test_init_db_is_idempotent_on_same_engine():
     engine = _memory_engine()
     try:

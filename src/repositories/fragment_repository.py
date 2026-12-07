@@ -1,5 +1,5 @@
-from sqlalchemy import delete, select
-from sqlalchemy.orm import Session
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session, selectinload
 
 from src.utils.abnt import ABNTUtils
 from src.contracts import FragmentPayload, FragmentRecord
@@ -8,6 +8,7 @@ from src.domains import (
     CompilationFragment,
     Fragment,
 )
+from src.repositories.eager_loading import related_resource_options
 
 
 class FragmentRepository:
@@ -16,50 +17,76 @@ class FragmentRepository:
     def __init__(self, session: Session):
         self.session = session
 
-    @staticmethod
-    def _citation_name(value: str) -> str:
-        value = value.strip()
-        if not value:
-            return value
-        return value[0].upper() + value[1:].lower()
+    def count_fragments(self) -> int:
+        return self.session.scalar(
+            select(func.count()).select_from(Fragment)
+        ) or 0
+
+    def fragment_counts_by_work(self) -> dict[int, int]:
+        rows = self.session.execute(
+            select(Fragment.bib_res_id, func.count(Fragment.id))
+            .group_by(Fragment.bib_res_id)
+        )
+        return {
+            bib_res_id: count
+            for bib_res_id, count in rows
+        }
+
+    def _fragments_statement(self):
+        return select(Fragment).options(
+            *related_resource_options(
+                selectinload(Fragment.bibliographic_resource)
+            )
+        )
 
     def list_fragments(self) -> list[FragmentRecord]:
         fragments = self.session.scalars(
-            select(Fragment).order_by(
+            self._fragments_statement().order_by(
                 Fragment.created_at.desc(),
                 Fragment.id.desc(),
             )
         ).all()
+        return self._records(fragments)
+
+    def list_fragments_for_resource(
+        self,
+        bib_res_id: int,
+    ) -> list[FragmentRecord]:
+        fragments = self.session.scalars(
+            self._fragments_statement()
+            .where(Fragment.bib_res_id == bib_res_id)
+            .order_by(Fragment.created_at.desc(), Fragment.id.desc())
+        ).all()
+        return self._records(fragments)
+
+    def search_fragments(
+        self,
+        query: str,
+        limit: int = 4,
+    ) -> list[FragmentRecord]:
+        term = query.strip().casefold()
+        if not term:
+            return []
+        fragments = self.session.scalars(
+            self._fragments_statement()
+            .where(
+                func.casefold(Fragment.excerpt).contains(
+                    term, autoescape=True
+                )
+            )
+            .order_by(Fragment.created_at.desc(), Fragment.id.desc())
+            .limit(limit)
+        ).all()
+        return self._records(fragments)
+
+    def _records(
+        self,
+        fragments: list[Fragment],
+    ) -> list[FragmentRecord]:
         records: list[FragmentRecord] = []
         for fragment in fragments:
             resource = fragment.bibliographic_resource
             work = resource.specific_work
-            authors = resource.authors
-            citation_author = '; '.join(
-                (
-                    self._citation_name(author.last_name)
-                    if not author.corporation
-                    else (
-                        self._citation_name(
-                            author.jurisdiction.given_names
-                        )
-                        + '. '
-                        + self._citation_name(author.given_names)
-                        if author.jurisdiction is not None
-                        else self._citation_name(author.given_names)
-                    )
-                )
-                for author in authors
-            )
-            if not citation_author and work is not None:
-                citation_author = ABNTUtils.format_title_without_author(
-                    work.title,
-                    preserve_title_spelling=(
-                        work.preserve_title_spelling
-                    ),
-                )
-                if not work.preserve_title_spelling:
-                    citation_author = self._citation_name(citation_author)
             records.append({
                 'id': fragment.id,
                 'fragment_type': fragment.fragment_type,
@@ -68,7 +95,10 @@ class FragmentRepository:
                 'work_title': (
                     work.title if work is not None else 'Obra sem detalhes'
                 ),
-                'citation_author': citation_author,
+                'citation_author': ABNTUtils.citation_author(
+                    resource.authors,
+                    work,
+                ),
                 'display_year': work.display_year if work is not None else '',
                 'location_type': fragment.location_type,
                 'location_value': fragment.location_value,

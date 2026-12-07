@@ -61,7 +61,7 @@ class WorksInspectorMixin:
         work = self._get_specific_work(resource)
         type_label = self._type_label(resource)
         icon_name, icon_style = TYPE_ICONS.get(type_label, ("file-lines", "regular"))
-        fragments = self.context.fragments_by_work.get(resource.id, [])
+        fragments = self.context.fragments_for(resource.id)
 
         top = ft.Row(
             [

@@ -250,3 +250,6 @@ data/backups/
 *token.json
 *hupomnemata_conflict_*.db
 data/sync/
+
+# OpenCode plugin dependencies
+.opencode/node_modules/

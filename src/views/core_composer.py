@@ -130,6 +130,7 @@ class CoreComposer:
         on_reverse_import: Callable[[], None] | None = None,
         on_update_magazine: Callable[[int, str, str], None] | None = None,
         on_delete_magazine: Callable[[int], None] | None = None,
+        on_data_changed: Callable[[], None] | None = None,
     ):
         self.page = page
         self.scale = scale
@@ -215,6 +216,7 @@ class CoreComposer:
         self.on_reverse_import = on_reverse_import
         self.on_update_magazine = on_update_magazine
         self.on_delete_magazine = on_delete_magazine
+        self.on_data_changed = on_data_changed
         self.fragment_dialog_composer: FragmentsComposer | None = None
         self.sidebar_compilations_expanded: bool = True
         self.sidebar_composer = None

@@ -1,6 +1,9 @@
 """Testes para a reestruturação da Revista como contêiner estruturante guarda-chuva."""
 
 from datetime import date
+from unittest.mock import patch
+
+import pytest
 
 from src.domains import (
     BibliographicResource,
@@ -8,6 +11,7 @@ from src.domains import (
     JournalArticle,
     Magazine,
 )
+from src.repositories.work_repository import WorkRepository
 from src.services.work_form_service import WorkFormService
 from src.services.work_service import WorkService
 from src.views.work_insert_specs.catalog import TYPE_GROUPS
@@ -243,6 +247,42 @@ def test_magazine_cascade_delete_and_update(clean_db):
     # Nenhuma obra ou revista deve restar
     remaining = ws.list_works()
     assert len(remaining) == 0
+
+
+def test_magazine_cascade_rolls_back_everything_on_failure(clean_db):
+    """Uma falha no meio da cascata não pode deixar o acervo pela metade."""
+    ws = WorkService()
+    wfs = WorkFormService()
+
+    from src.services.metadata_service import find_or_create_magazine
+    mag_id, _ = find_or_create_magazine("Revista Atômica", "Brasília")
+
+    for index in (1, 2):
+        ws.create(wfs.prepare_payload({
+            "work_type": "journal_article",
+            "title": f"Artigo {index}",
+            "date_anchor": "01/2020",
+            "number": index,
+            "parent_bibliographic_resource_id": mag_id,
+            "is_partial": True,
+            "authors": [{"name": f"Autor {index}"}],
+        }))
+
+    original = WorkRepository._remove_work
+    calls = {"count": 0}
+
+    def flaky(repo, work):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RuntimeError("falha simulada")
+        return original(repo, work)
+
+    with patch.object(WorkRepository, "_remove_work", flaky):
+        with pytest.raises(RuntimeError):
+            ws.remove_magazine_cascade(mag_id)
+
+    titles = {work.specific_work.title for work in ws.list_works()}
+    assert {"Revista Atômica", "Artigo 1", "Artigo 2"} <= titles
 
 
 def test_search_works_excludes_magazines_by_default(clean_db):

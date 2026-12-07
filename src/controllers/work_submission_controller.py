@@ -28,6 +28,7 @@ class WorkSubmissionController:
         form_service: WorkFormService,
         show_message: Callable[[str, str], None],
         close_insert_work: Callable[[], None],
+        on_data_changed: Callable[[], None] | None = None,
     ) -> None:
         self.page = page
         self.config = config
@@ -35,6 +36,7 @@ class WorkSubmissionController:
         self.form_service = form_service
         self.show_message = show_message
         self.close_insert_work = close_insert_work
+        self.on_data_changed = on_data_changed
         self._pending_payload: WorkCreationPayload | None = None
         self._pending_author_ids: dict[int, int] = {}
         self._new_author_indexes: set[int] = set()
@@ -62,6 +64,7 @@ class WorkSubmissionController:
             self._pending_payload = self.form_service.prepare_payload(
                 form_data
             )
+            self._ensure_journal_magazine(form_data, self._pending_payload)
             self._pending_author_ids.clear()
             self._new_author_indexes.clear()
             self._pending_on_created = on_created
@@ -142,11 +145,23 @@ class WorkSubmissionController:
                 isinstance(value, str) and not value.strip()
             ):
                 missing.append(field.label.rstrip(' *'))
+                continue
+            if field.kind == 'number' and not isinstance(value, bool):
+                try:
+                    if float(value) <= 0:
+                        missing.append(field.label.rstrip(' *'))
+                except (TypeError, ValueError):
+                    pass
 
         if (
             is_partial
         ) and not form_data.get('parent_bibliographic_resource_id'):
-            missing.append('Obra-pai')
+            # Artigo importado traz o periódico; a revista é criada no submit.
+            if not (
+                work_type == 'journal_article'
+                and str(form_data.get('journal_title') or '').strip()
+            ):
+                missing.append('Obra-pai')
         if (
             work_type == 'audio_document'
             and form_data.get('is_partial')
@@ -200,6 +215,33 @@ class WorkSubmissionController:
                 missing.append('Página final da parte')
         return missing
 
+    @staticmethod
+    def _ensure_journal_magazine(
+        form_data: dict[str, object],
+        payload: WorkCreationPayload,
+    ) -> None:
+        """Cria/vincula a revista só com payload válido; o preview não grava."""
+        work_data = payload['work_data']
+        if (
+            form_data.get('work_type') != 'journal_article'
+            or work_data.get('parent_bibliographic_resource_id')
+        ):
+            return
+        title = str(form_data.get('journal_title') or '').strip()
+        if not title:
+            return
+        from src.services.metadata_service import find_or_create_magazine
+
+        magazine_id, _ = find_or_create_magazine(
+            title,
+            str(
+                form_data.get('publication_city')
+                or form_data.get('publication_place')
+                or '[s.l.]'
+            ),
+        )
+        work_data['parent_bibliographic_resource_id'] = magazine_id
+
     def _continue_pending_submission(self, close_form: bool) -> bool:
         if self._pending_payload is None:
             return False
@@ -234,6 +276,8 @@ class WorkSubmissionController:
         on_created = self._pending_on_created
         on_deferred_close = self._pending_on_deferred_close
         self._clear_pending_submission()
+        if self.on_data_changed is not None:
+            self.on_data_changed()
         if close_form:
             if on_deferred_close is not None:
                 on_deferred_close()

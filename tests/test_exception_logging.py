@@ -1,10 +1,13 @@
 """Testes de observabilidade: falhas recuperáveis devem ser registradas."""
 
+import logging
+from pathlib import Path
 from unittest.mock import patch
 
 from src.controllers.core_controller import CoreController
 from src.services.cloud_sync_service import CloudSyncService
 from src.services.metadata_service import MetadataService
+from src.utils import error_log
 from src.views.sidebar import SidebarData
 
 
@@ -58,3 +61,44 @@ def test_sidebar_failure_is_logged_and_returns_empty_data():
     assert result.fragments is None
     log.assert_called_once()
     assert "sidebar_data" in log.call_args.args[0]
+
+
+def test_log_exception_uses_rotating_handler(tmp_path, monkeypatch):
+    logger = logging.getLogger(error_log.LOGGER_NAME)
+    log_path = tmp_path / "logs" / "error_log.txt"
+    monkeypatch.setattr(error_log, "LOG_PATH", log_path)
+    monkeypatch.setattr(logger, "handlers", [])
+
+    error_log.log_exception("contexto", ValueError("falha"))
+
+    file_handlers = [
+        handler
+        for handler in logger.handlers
+        if isinstance(handler, error_log.RotatingFileHandler)
+    ]
+    assert len(file_handlers) == 1
+    assert Path(file_handlers[0].baseFilename).resolve() == log_path.resolve()
+    assert "contexto: falha" in log_path.read_text(encoding="utf-8")
+
+
+def test_log_exception_falls_back_to_stderr_when_directory_is_unwritable(
+    tmp_path, monkeypatch
+):
+    logger = logging.getLogger(error_log.LOGGER_NAME)
+    monkeypatch.setattr(error_log, "LOG_PATH", tmp_path / "logs" / "error_log.txt")
+    monkeypatch.setattr(logger, "handlers", [])
+
+    def _deny(_path):
+        raise PermissionError("diretório somente leitura")
+
+    monkeypatch.setattr(error_log, "_create_file_handler", _deny)
+
+    error_log.log_exception("contexto", ValueError("falha"))
+
+    fallback_handlers = [
+        handler
+        for handler in logger.handlers
+        if getattr(handler, "_hupomnemata_stderr", False)
+    ]
+    assert len(fallback_handlers) == 1
+    assert isinstance(fallback_handlers[0], logging.StreamHandler)

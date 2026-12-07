@@ -221,7 +221,6 @@ dessas telas não foi redesenhado.
 |---|---|
 | `src/configs/params.json` | cores da tabela acima, `sidebar_width` 240, `card_radius` 8, alturas de controle |
 | `assets/fonts/` | adicionar `fa-solid-900.ttf` e `fa-regular-400.ttf` (Font Awesome Free) |
-| `src/utils/ft_icons.py` | mapa de nomes para codepoints do Font Awesome |
 | `src/utils/view_styles.py` | tirar `letter_spacing=2`; rótulo acima; borda 1 px; foco dourado |
 | `src/views/core_composer.py` | barra de título (histórico + breadcrumb), cabeçalho de página padrão, paleta ⌘K via `page.on_keyboard_event` |
 | `src/views/sidebar.py` | grupos, contadores, compilações aninhadas, status + tema no rodapé |

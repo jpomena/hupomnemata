@@ -93,6 +93,7 @@ class WorkControllerMixin:
 
         def on_import_success(count: int) -> None:
             if count > 0:
+                self._invalidate_navigation_cache()
                 if hasattr(self, "navigate"):
                     self.navigate("Acervo")
                 if hasattr(self, "show_message"):
@@ -120,20 +121,6 @@ class WorkControllerMixin:
         """Abre o formulário de cadastro pré-preenchido com os metadados importados."""
         parent_id = getattr(metadata, "parent_work_id", None)
         parent_title = getattr(metadata, "parent_work_title", "")
-        if not parent_id and metadata.work_type == "journal_article":
-            j_title = metadata.values.get("journal_title")
-            if j_title:
-                try:
-                    from src.services.metadata_service import find_or_create_magazine
-
-                    pub_place = str(
-                        metadata.values.get("publication_city")
-                        or metadata.values.get("publication_place")
-                        or "[s.l.]"
-                    )
-                    parent_id, parent_title = find_or_create_magazine(str(j_title), pub_place)
-                except Exception:
-                    pass
 
         modal = CoreComposer.compose_work_insert_modal(
             page=self.page,
@@ -476,6 +463,7 @@ class WorkControllerMixin:
             )
             return
 
+        self._invalidate_navigation_cache()
         self.navigate('Acervo')
         self.show_message(
             'Obra excluída do acervo.', self.view_config.colors['gold']
@@ -490,6 +478,7 @@ class WorkControllerMixin:
                 removed += 1
             except Exception as error:
                 log_exception("Falha ao excluir uma obra em lote", error)
+        self._invalidate_navigation_cache()
         self.navigate('Acervo', push_history=False)
         if removed == len(resources):
             message = 'Obra excluída do acervo.' if removed == 1 else f'{removed} obras excluídas do acervo.'
@@ -509,6 +498,7 @@ class WorkControllerMixin:
             )
             return
 
+        self._invalidate_navigation_cache()
         self.navigate('Acervo', push_history=False)
         msg = (
             f"Periódico e {removed_children} artigo(s) excluídos do acervo."

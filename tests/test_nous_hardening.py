@@ -49,6 +49,60 @@ def test_api_key_travels_in_header_not_in_url(monkeypatch):
     assert 'AIzaSySecretKey' not in captured['url']
 
 
+def test_models_discovered_once_per_key_and_client_reused(monkeypatch):
+    calls = {'constructors': 0, 'gets': 0, 'posts': 0}
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            calls['constructors'] += 1
+
+        def get(self, url, **kwargs):
+            calls['gets'] += 1
+
+            class Response:
+                status_code = 200
+
+                @staticmethod
+                def json():
+                    return {'models': [
+                        {'name': 'models/gemini-2.5-flash',
+                         'supportedGenerationMethods': ['generateContent']},
+                    ]}
+
+            return Response()
+
+        def post(self, url, json=None):
+            calls['posts'] += 1
+
+            class Response:
+                status_code = 200
+
+                @staticmethod
+                def json():
+                    return {'candidates': [{'content': {'parts': [{'text': 'OK'}]}}]}
+
+            return Response()
+
+    monkeypatch.setattr(httpx, 'Client', Client)
+    service = NousAIService()
+
+    assert service.get_candidate_models('AIzaSyKey') == ['gemini-2.5-flash']
+    assert service.get_candidate_models('AIzaSyKey') == ['gemini-2.5-flash']
+    assert calls['gets'] == 1
+
+    # test_connection e generate não podem redescobrir modelos nem abrir novo cliente
+    # para o mesmo timeout.
+    assert service.test_connection('AIzaSyKey')[0] is True
+    assert service.test_connection('AIzaSyKey')[0] is True
+    assert calls['gets'] == 1
+    assert calls['posts'] == 2
+    assert calls['constructors'] == 2  # um cliente por timeout (12s descoberta, 15s teste)
+
+    # Outra chave tem cache próprio.
+    service.get_candidate_models('AIzaSyOtherKey')
+    assert calls['gets'] == 2
+
+
 def test_preferred_client_is_used_for_generation(monkeypatch):
     seen = {}
 

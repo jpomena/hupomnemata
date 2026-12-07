@@ -36,6 +36,7 @@ class FragmentControllerMixin:
             )
             return False
 
+        self._invalidate_navigation_cache()
         self.navigate('Fragmentos')
         self.show_message(message, self.view_config.colors['gold'])
         return True
@@ -84,6 +85,7 @@ class FragmentControllerMixin:
             )
             return False
 
+        self._invalidate_navigation_cache()
         self.refresh_compilation_hub(compilation_id)
         self.show_message(message, self.view_config.colors['gold'])
         return True
@@ -104,6 +106,7 @@ class FragmentControllerMixin:
             )
             return
 
+        self._invalidate_navigation_cache()
         self.navigate('Fragmentos')
         self.show_message(
             'Fragmento excluído.', self.view_config.colors['gold']

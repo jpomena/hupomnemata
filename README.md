@@ -79,10 +79,11 @@ Inspirado no conceito clássico foucaultiano dos *hupomnēmata* — os cadernos 
 A suíte de testes cobre formatadores, validações de domínio, repositórios, serviços de metadados, parsers de referências, integridade do SQLite, migrações Alembic e fluxos visuais Flet:
 
 ```powershell
+pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Atualmente, **707 testes automatizados** garantem a integridade operacional e visual do sistema. A análise estática é feita com:
+Atualmente, **755 testes automatizados** garantem a integridade operacional e visual do sistema. A análise estática é feita com:
 
 ```powershell
 python -m flake8 src tests main.py
@@ -158,5 +159,14 @@ repositórios nem estratégias — essa fronteira é verificada pela suíte.
   registros completos antes do reparo.
 * **Credenciais**: a chave Gemini e o token OAuth do Google Drive são guardados
   no cofre do sistema via `keyring`; o fallback local é `secrets.json` dentro do
-  diretório de dados, com permissões restritas e nunca versionado.
-* **Auditoria de Logs**: exceções tratadas e diagnósticos de execução são registrados com stack trace completo em `logs/hupomnemata.txt`.
+  diretório de dados, com permissões restritas e nunca versionado. A
+  sincronização com o Drive também exige um client OAuth do Google: baixe o JSON
+  em *Google Cloud Console → APIs & Services → Credentials → OAuth client ID →
+  Desktop app* e salve como `src/configs/credentials_user.json` (ou
+  `src/configs/credentials.json`, o caminho empacotado). Ambos são ignorados pelo
+  git; sem o arquivo, “Autenticar” falha com `FileNotFoundError` apontando o
+  caminho esperado.
+* **Auditoria de Logs**: exceções tratadas e diagnósticos de execução são
+  registrados com stack trace completo em
+  `<diretório de dados>/logs/error_log.txt`, rotativo (1 MB por arquivo, até 3
+  backups). Se o diretório não for gravável, os erros vão para `stderr`.

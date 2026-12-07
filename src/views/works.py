@@ -108,7 +108,7 @@ class WorksComposer(WorksTableMixin, WorksToolbarMixin, WorksInspectorMixin):
         return WORK_TYPE_LABELS.get(type(work).__name__, type(work).__name__)
 
     def _fragment_count(self, resource) -> int:
-        return len(self.context.fragments_by_work.get(resource.id, []))
+        return self.context.fragment_counts.get(resource.id, 0)
 
     @staticmethod
     def _is_magazine(resource: BibliographicResource | None) -> bool:

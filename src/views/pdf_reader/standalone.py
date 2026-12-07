@@ -81,7 +81,8 @@ def open_pdf_standalone_window(
 def run_standalone_reader(resource_id: int) -> None:
     """Ponto de entrada que inicializa a aplicação Flet da janela dedicada."""
     bootstrap_user_environment()
-    init_db()
+    # A auditoria de integridade é do processo principal; cada leitor só migra.
+    init_db(audit=False)
     settings_service = SettingsService()
     settings = settings_service.load_settings()
 

@@ -43,6 +43,18 @@ WORK_TYPE_OPTIONS: list[tuple[str, str]] = [
 WORK_TYPE_MAP: dict[str, str] = dict(WORK_TYPE_OPTIONS)
 
 
+def _full_date_or_empty(value: str) -> str:
+    """Monta DD/MM/AAAA apenas com componentes reais; sem data, devolve vazio."""
+    parts = [part.strip() for part in value.split("/") if part.strip()]
+    if len(parts) == 3:
+        return f"{parts[0].zfill(2)}/{parts[1].zfill(2)}/{parts[2]}"
+    if len(parts) == 2:
+        return f"01/{parts[0].zfill(2)}/{parts[1]}"
+    if len(parts) == 1 and parts[0].isdigit() and len(parts[0]) == 4:
+        return f"01/01/{parts[0]}"
+    return ""
+
+
 def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, Any]:
     """Normaliza e enriquece os metadados brutos conforme as exigências do modelo de destino."""
     sanitized = dict(meta)
@@ -50,11 +62,13 @@ def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, An
 
     raw_date = str(sanitized.get("date_anchor") or "").strip()
     year_match = re.search(r"\b(19\d\d|20\d\d)\b", raw_date)
-    year_str = year_match.group(1) if year_match else "2024"
-    year_int = int(year_str)
+    year_str = year_match.group(1) if year_match else ""
+    year_int = int(year_str) if year_str else 0
+    if not year_match:
+        sanitized["date_precision"] = "Data desconhecida"
 
     if not sanitized.get("title"):
-        sanitized["title"] = "Obra sem título"
+        sanitized["title"] = "[Sem título]"
     if not sanitized.get("publication_place"):
         sanitized["publication_place"] = "[s.l.]"
     if not sanitized.get("publisher"):
@@ -65,16 +79,21 @@ def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, An
         j_title = str(
             sanitized.get("journal_title")
             or sanitized.get("publisher")
-            or "Revista Acadêmica"
+            or ""
         ).strip()
-        pub_place = str(sanitized.get("publication_place") or "[s.l.]")
-        parent_id, _ = find_or_create_magazine(j_title, pub_place)
-        sanitized["parent_bibliographic_resource_id"] = parent_id
-        sanitized["journal_title"] = j_title
+        if j_title and j_title != "[s.n.]":
+            pub_place = str(sanitized.get("publication_place") or "[s.l.]")
+            parent_id, _ = find_or_create_magazine(j_title, pub_place)
+            sanitized["parent_bibliographic_resource_id"] = parent_id
+            sanitized["journal_title"] = j_title
 
-        # Assegura que publisher não seja poluído com o nome do periódico
-        if sanitized.get("publisher") == j_title or not sanitized.get("publisher"):
-            sanitized["publisher"] = "[s.n.]"
+            # Assegura que publisher não seja poluído com o nome do periódico
+            if sanitized.get("publisher") == j_title:
+                sanitized["publisher"] = "[s.n.]"
+        else:
+            # Sem periódico identificado não há obra-pai: o repositório recusa
+            # a parte com "Selecione uma obra-pai" em vez de criar uma revista fantasma.
+            sanitized["journal_title"] = ""
 
         # Trata paginação (part_start_page / part_end_page)
         start_p = str(sanitized.get("part_start_page") or sanitized.get("start_page") or "").strip()
@@ -106,7 +125,9 @@ def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, An
                 sanitized["volume"] = None
 
         parts = [p for p in raw_date.split("/") if p]
-        if len(parts) == 1:
+        if not year_str:
+            sanitized["date_anchor"] = ""
+        elif len(parts) == 1:
             sanitized["date_anchor"] = f"01/{year_str}"
         elif len(parts) == 3:
             sanitized["date_anchor"] = f"{parts[1].zfill(2)}/{parts[2]}"
@@ -117,25 +138,39 @@ def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, An
 
     elif work_type == "academic_monograph":
         sanitized["is_partial"] = False
-        sanitized.setdefault("thesis_type", "Dissertação")
-        sanitized.setdefault("education_level", "Pós-Graduação")
-        sanitized.setdefault("course", "Geral")
-        sanitized.setdefault(
-            "faculty",
-            sanitized.get("institution")
-            or sanitized.get("publisher")
-            or "Universidade",
+        sanitized["thesis_type"] = str(
+            sanitized.get("thesis_type") or "[s.n.]"
+        ).strip()
+        sanitized["education_level"] = str(
+            sanitized.get("education_level") or "[s.n.]"
+        ).strip()
+        sanitized["course"] = str(
+            sanitized.get("course") or "[s.n.]"
+        ).strip()
+        sanitized["faculty"] = str(
+            sanitized.get("faculty")
+            or sanitized.get("institution")
+            or "[s.n.]"
+        ).strip()
+        sanitized["defense_year"] = int(
+            sanitized.get("defense_year") or year_int
         )
-        sanitized["defense_year"] = int(sanitized.get("defense_year") or year_int)
-        sanitized["page_quantity"] = int(sanitized.get("page_quantity") or 100)
+        sanitized["page_quantity"] = int(
+            sanitized.get("page_quantity") or 0
+        )
         sanitized["date_anchor"] = year_str
 
     elif work_type == "monographic_proceedings":
         sanitized["is_partial"] = False
-        title_str = sanitized.get("title", "Evento")
-        sanitized.setdefault("event_name", f"Anais do {title_str}")
-        sanitized["event_year"] = int(sanitized.get("event_year") or year_int)
-        sanitized["publication_year"] = int(sanitized.get("publication_year") or year_int)
+        sanitized["event_name"] = str(
+            sanitized.get("event_name") or "[s.n.]"
+        ).strip()
+        sanitized["event_year"] = int(
+            sanitized.get("event_year") or year_int
+        )
+        sanitized["publication_year"] = int(
+            sanitized.get("publication_year") or year_int
+        )
         sanitized["date_anchor"] = year_str
 
     elif work_type == "newspaper_article":
@@ -146,7 +181,9 @@ def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, An
             "start_page", sanitized.get("part_start_page") or "s.p."
         )
         parts = [p for p in raw_date.split("/") if p]
-        if len(parts) == 1:
+        if not year_str:
+            sanitized["date_anchor"] = ""
+        elif len(parts) == 1:
             sanitized["date_anchor"] = f"01/01/{year_str}"
         elif len(parts) == 2:
             sanitized["date_anchor"] = f"01/{parts[0].zfill(2)}/{parts[1]}"
@@ -159,52 +196,39 @@ def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, An
 
     elif work_type == "statute":
         sanitized["is_partial"] = False
-        sanitized.setdefault("publication_media", "Diário Oficial")
-        if sanitized.get("publication_place") in (None, "", "[s.l.]"):
-            sanitized["publication_place"] = "Brasília"
+        sanitized["publication_media"] = str(
+            sanitized.get("publication_media") or "[s.n.]"
+        ).strip()
         raw_prom = str(sanitized.get("promulgation_date") or raw_date).strip()
-        parts = [p for p in raw_prom.split("/") if p]
-        if len(parts) == 1:
-            full_date = f"01/01/{year_str}"
-        elif len(parts) == 2:
-            full_date = f"01/{parts[0].zfill(2)}/{parts[1]}"
-        elif len(parts) == 3:
-            full_date = f"{parts[0].zfill(2)}/{parts[1].zfill(2)}/{parts[2]}"
-        else:
-            full_date = f"01/01/{year_str}"
+        full_date = _full_date_or_empty(raw_prom)
         sanitized["date_anchor"] = full_date
         sanitized["promulgation_date"] = full_date
+        if full_date and not year_match:
+            sanitized["date_precision"] = "Data exata"
 
     elif work_type == "caselaw":
         sanitized["is_partial"] = False
         court_val = str(sanitized.get("court") or "").strip()
-        sanitized.setdefault("publication_media", court_val or "Diário da Justiça")
-        sanitized.setdefault("decision_type", "Acórdão")
-        if sanitized.get("publication_place") in (None, "", "[s.l.]"):
-            sanitized["publication_place"] = "Brasília"
+        sanitized["publication_media"] = str(
+            sanitized.get("publication_media") or court_val or "[s.n.]"
+        ).strip()
+        sanitized["decision_type"] = str(
+            sanitized.get("decision_type") or "[s.n.]"
+        ).strip()
         if court_val:
             sanitized.setdefault("panel", court_val)
             sanitized.setdefault("region", court_val)
-        else:
-            sanitized.setdefault("panel", "Tribunal Pleno")
-            sanitized.setdefault("region", "[s.r.]")
 
         raw_dec = str(
             sanitized.get("decision_date")
             or sanitized.get("judgment_date")
             or raw_date
         ).strip()
-        parts = [p for p in raw_dec.split("/") if p]
-        if len(parts) == 1:
-            full_date = f"01/01/{year_str}"
-        elif len(parts) == 2:
-            full_date = f"01/{parts[0].zfill(2)}/{parts[1]}"
-        elif len(parts) == 3:
-            full_date = f"{parts[0].zfill(2)}/{parts[1].zfill(2)}/{parts[2]}"
-        else:
-            full_date = f"01/01/{year_str}"
+        full_date = _full_date_or_empty(raw_dec)
         sanitized["date_anchor"] = full_date
         sanitized["decision_date"] = full_date
+        if full_date and not year_match:
+            sanitized["date_precision"] = "Data exata"
 
     elif work_type == "editorial_monograph":
         is_chapter = bool(
@@ -231,7 +255,6 @@ def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, An
     elif work_type == "miscellaneous_digital_document":
         sanitized["is_partial"] = False
         sanitized["date_anchor"] = year_str
-        sanitized.setdefault("publication_place", "[s.l.]")
         raw_access = str(sanitized.get("viewed_at") or sanitized.get("access_date") or "").strip()
         if raw_access:
             parts = [p for p in raw_access.split("/") if p]
@@ -241,10 +264,12 @@ def sanitize_work_metadata(meta: dict[str, Any], work_type: str) -> dict[str, An
                 sanitized["viewed_at"] = f"01/{parts[0].zfill(2)}/{parts[1]}"
             elif len(parts) == 1:
                 match_acc_year = re.search(r"\b(19\d\d|20\d\d)\b", raw_access)
-                acc_year = match_acc_year.group(1) if match_acc_year else year_str
-                sanitized["viewed_at"] = f"01/01/{acc_year}"
-
-    return sanitized
+                if match_acc_year:
+                    sanitized["viewed_at"] = (
+                        f"01/01/{match_acc_year.group(1)}"
+                    )
+                else:
+                    sanitized.pop("viewed_at", None)
 
     return sanitized
 
@@ -1023,7 +1048,7 @@ class ReverseImportModalDialog:
         type_dropdown_card.on_change = on_card_type_changed
 
         if ok:
-            title = meta.get("title", "Obra sem título")
+            title = meta.get("title") or "[Sem título]"
             subtitle = meta.get("subtitle")
             full_title = f"{title}: {subtitle}" if subtitle else title
 
@@ -1038,7 +1063,7 @@ class ReverseImportModalDialog:
                         author_names.append(a)
             authors_str = "; ".join([n for n in author_names if n]) or "Autoria não identificada"
 
-            year = meta.get("date_anchor", "s.d.")
+            year = meta.get("date_anchor") or "s.d."
             pub = meta.get("publisher") or ""
             j_title = meta.get("journal_title") or ""
             place = meta.get("publication_place") or ""
@@ -1046,7 +1071,7 @@ class ReverseImportModalDialog:
 
             details_parts = [f"Ano: {year}"]
             if w_type == "journal_article":
-                rev = j_title or pub or "Revista Acadêmica"
+                rev = j_title or pub or "[s.n.]"
                 vol = f"v. {meta.get('volume')}" if meta.get("volume") else ""
                 num = f"n. {meta.get('number')}" if meta.get("number") else ""
                 p_range = ""
@@ -1059,7 +1084,7 @@ class ReverseImportModalDialog:
                 if vol_num:
                     details_parts.append(vol_num)
             elif w_type == "caselaw":
-                dec_type = meta.get("decision_type") or "Acórdão"
+                dec_type = meta.get("decision_type") or "[s.n.]"
                 tribunal = meta.get("panel") or meta.get("region") or meta.get("court") or ""
                 num_proc = meta.get("case_number")
                 details_parts.append(f"Decisão: {dec_type}")
@@ -1068,7 +1093,7 @@ class ReverseImportModalDialog:
                 if num_proc:
                     details_parts.append(f"Processo: {num_proc}")
             elif w_type == "statute":
-                media = meta.get("publication_media") or "Diário Oficial"
+                media = meta.get("publication_media") or "[s.n.]"
                 promulg = meta.get("promulgation_date") or year
                 details_parts.append(f"Promulgação: {promulg}")
                 details_parts.append(f"Veículo: {media}")
@@ -1143,6 +1168,10 @@ class ReverseImportModalDialog:
 
     def _on_save_all_clicked(self) -> None:
         """Persiste as obras selecionadas no acervo do banco de dados."""
+        from src.controllers.work_submission_controller import (
+            WorkSubmissionController,
+        )
+
         items_to_save = [
             it for it in self.items
             if it.get("selected") and it.get("success") and it.get("metadata")
@@ -1162,6 +1191,17 @@ class ReverseImportModalDialog:
             )
             try:
                 sanitized_meta = sanitize_work_metadata(meta, target_work_type)
+                missing = WorkSubmissionController._missing_required_fields(
+                    sanitized_meta
+                )
+                if missing:
+                    title = meta.get("title", "Obra")
+                    errors.append(
+                        f"{title}: preencha os campos obrigatórios: "
+                        + ", ".join(missing)
+                        + "."
+                    )
+                    continue
                 payload = self.form_service.prepare_payload(sanitized_meta)
                 self.work_service.create(payload)
                 saved_count += 1

@@ -109,6 +109,6 @@ def test_no_method_is_defined_in_more_than_one_mro_class():
 def test_mixins_have_no_init_and_keep_context_dataclass_intact():
     for mixin in MIXINS:
         assert "__init__" not in mixin.__dict__
-    assert AcervoContext().fragments_by_work == {}
+    assert AcervoContext().fragments_for(1) == []
     assert AcervoContext().compilations_by_work == {}
     assert AcervoContext().compilations == []

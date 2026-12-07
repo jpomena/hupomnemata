@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from pypdf import PdfReader
+import pymupdf
 from sqlalchemy import select
 
 from src.configs.paths import resolve_data_dir, resolve_pdf_storage_dir
@@ -68,8 +68,8 @@ class PdfService:
     def extract_page_count(file_path: Path) -> int | None:
         """Extrai o número total de páginas do arquivo PDF."""
         try:
-            reader = PdfReader(str(file_path))
-            return len(reader.pages)
+            with pymupdf.open(str(file_path)) as doc:
+                return doc.page_count
         except Exception as error:
             log_exception(f'Falha ao ler páginas do PDF {file_path}', error)
             return None
@@ -114,20 +114,42 @@ class PdfService:
                     dest_path.unlink()
                 raise ValueError(f'Obra bibliográfica {bib_res_id} não encontrada.')
 
-            # Se havia um PDF anterior com caminho diferente, remove o arquivo órfão
-            if resource.pdf_path and resource.pdf_path != rel_path:
-                old_file = self.resolve_path(resource.pdf_path)
-                if old_file.exists() and old_file.is_file():
-                    try:
-                        old_file.unlink()
-                    except Exception as err:
-                        log_exception('Falha ao remover PDF anterior substituído', err)
-
+            # Persiste primeiro: o arquivo antigo só pode ser removido depois do
+            # commit, senão uma falha deixa a linha apontando para PDF inexistente.
+            previous_path = resource.pdf_path
+            previous_file = (
+                self.resolve_path(previous_path) if previous_path else None
+            )
+            same_file = (
+                previous_file is not None
+                and previous_file.resolve() == dest_path.resolve()
+            )
             resource.pdf_filename = filename
             resource.pdf_path = rel_path
             resource.pdf_sha256 = sha256_hash
             resource.pdf_page_count = page_count
-            session.commit()
+            try:
+                session.commit()
+            except Exception:
+                session.rollback()
+                # Remove a cópia nova, jamais o arquivo que a linha antiga ainda
+                # referencia (quando o caminho é o mesmo, a cópia sobrescreveu).
+                if not same_file and dest_path.exists():
+                    try:
+                        dest_path.unlink()
+                    except Exception as cleanup_err:
+                        log_exception(
+                            'Falha ao remover cópia nova após falha de commit',
+                            cleanup_err,
+                        )
+                raise
+
+            if previous_file is not None and not same_file:
+                if previous_file.exists() and previous_file.is_file():
+                    try:
+                        previous_file.unlink()
+                    except Exception as err:
+                        log_exception('Falha ao remover PDF anterior substituído', err)
 
             return {
                 'bib_res_id': bib_res_id,
@@ -150,6 +172,18 @@ class PdfService:
 
             old_pdf_path = resource.pdf_path
 
+            # Remove anotações do PDF desanexado
+            for ann in list(resource.pdf_annotations or []):
+                session.delete(ann)
+
+            resource.pdf_filename = None
+            resource.pdf_path = None
+            resource.pdf_sha256 = None
+            resource.pdf_page_count = None
+            resource.pdf_page_offset = 0
+            session.commit()
+
+            # Só apaga o arquivo depois de consumar a desvinculação no banco.
             if delete_file:
                 other = (
                     session.query(BibliographicResource.id)
@@ -167,16 +201,6 @@ class PdfService:
                         except Exception as err:
                             log_exception(f'Falha ao deletar PDF físico {target_file}', err)
 
-            # Remove anotações do PDF desanexado
-            for ann in list(resource.pdf_annotations or []):
-                session.delete(ann)
-
-            resource.pdf_filename = None
-            resource.pdf_path = None
-            resource.pdf_sha256 = None
-            resource.pdf_page_count = None
-            resource.pdf_page_offset = 0
-            session.commit()
             return True
 
     def cleanup_orphan_files(self) -> int:

@@ -43,6 +43,7 @@ class CompilationControllerMixin:
             )
             return None
 
+        self._invalidate_navigation_cache()
         self.show_message(
             'Compilação criada.', self.view_config.colors['gold']
         )
@@ -66,6 +67,7 @@ class CompilationControllerMixin:
             )
             return False
 
+        self._invalidate_navigation_cache()
         self.show_message(
             'Compilação atualizada.', self.view_config.colors['gold']
         )
@@ -85,6 +87,7 @@ class CompilationControllerMixin:
             )
             return False
 
+        self._invalidate_navigation_cache()
         self.show_message(
             'Compilação excluída.', self.view_config.colors['gold']
         )
@@ -108,6 +111,7 @@ class CompilationControllerMixin:
             )
             return False
 
+        self._invalidate_navigation_cache()
         self.show_message(
             'Obra adicionada à compilação.', self.view_config.colors['gold']
         )
@@ -131,6 +135,7 @@ class CompilationControllerMixin:
             )
             return False
 
+        self._invalidate_navigation_cache()
         self.show_message(
             'Obra removida da compilação.', self.view_config.colors['gold']
         )

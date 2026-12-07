@@ -113,6 +113,32 @@ def test_map_csl_json_journal_article():
     assert result.authors[2]["corporation"] is True
 
 
+def test_map_csl_json_book_chapter_is_partial_book():
+    service = MetadataService()
+    csl_chapter = {
+        "type": "chapter",
+        "title": "A República de Platão",
+        "container-title": "História da Filosofia: dos pré-socráticos a Platão",
+        "publisher": "Editora Ática",
+        "page": "120-145",
+        "issued": {"date-parts": [[1997]]},
+        "author": [{"family": "Vernant", "given": "Jean-Pierre"}],
+    }
+
+    result = service._map_csl_json(
+        csl_chapter,
+        raw_doi="10.1234/cap.1",
+        normalized_doi="10.1234/cap.1",
+    )
+
+    assert result.work_type == "editorial_monograph"
+    assert result.values["title"] == "A República de Platão"
+    assert result.values["is_partial"] is True
+    assert result.values["part_start_page"] == "120"
+    assert result.values["part_end_page"] == "145"
+    assert result.parent_work_title == "História da Filosofia: dos pré-socráticos a Platão"
+
+
 def test_map_brasil_api_isbn():
     service = MetadataService()
     sample = {
@@ -523,28 +549,35 @@ def test_find_or_create_magazine(clean_db):
     assert mag_title == "Revista de Teste Temporária"
 
     # Segunda chamada com case diferente deve retornar o mesmo id sem duplicar
-    mag_id_2, mag_title_2 = find_or_create_magazine("revista de teste temporária")
+    mag_id_2, mag_title_2 = find_or_create_magazine("revista de teste temporária", "são paulo")
     assert mag_id_2 == mag_id
     assert mag_title_2 == "Revista de Teste Temporária"
+
+    # Sem local informado, reaproveita a revista existente
+    assert find_or_create_magazine("Revista de Teste Temporária")[0] == mag_id
+
+    # Homônima de outra cidade é outro periódico
+    other_id, _ = find_or_create_magazine("Revista de Teste Temporária", "Curitiba")
+    assert other_id != mag_id
 
     with pytest.raises(ValueError):
         find_or_create_magazine("   ")
 
-    # Limpar registro criado no teste
+    # Limpar registros criados no teste
     with SessionLocal() as session:
-        session.execute(delete(Magazine).where(Magazine.bib_res_id == mag_id))
-        session.execute(delete(BibliographicResource).where(BibliographicResource.id == mag_id))
+        for resource_id in (mag_id, other_id):
+            session.execute(delete(Magazine).where(Magazine.bib_res_id == resource_id))
+            session.execute(delete(BibliographicResource).where(BibliographicResource.id == resource_id))
         session.commit()
 
 
-def test_work_insert_modal_auto_provisions_magazine_for_journal_article(clean_db):
+def test_work_insert_modal_leaves_magazine_for_submit(clean_db):
     from types import SimpleNamespace
     from src.views.work_insert_modal import WorkInsertModalComposer
     from src.services.metadata_service import ImportedMetadata, IdentifierType
     from src.db.db import SessionLocal
-    from src.domains.core_domain import BibliographicResource
     from src.domains.periodicals import Magazine
-    from sqlalchemy import delete
+    from sqlalchemy import func, select
 
     config = _test_config()
     page = SimpleNamespace(update=MagicMock(), show_dialog=MagicMock(), pop_dialog=MagicMock())
@@ -574,17 +607,117 @@ def test_work_insert_modal_auto_provisions_magazine_for_journal_article(clean_db
     composer.apply_imported_metadata(meta_article)
 
     assert composer.selected.key == "journal_article"
-    assert composer.parent_work_id is not None
-    assert composer.parent_work_id > 0
+    assert composer.parent_work_id is None
     assert composer.parent_work_search == "Cell Research Journal"
     collected = composer._collect()
-    assert collected["parent_bibliographic_resource_id"] == composer.parent_work_id
+    assert collected["parent_bibliographic_resource_id"] is None
+    assert collected["journal_title"] == "Cell Research Journal"
 
-    # Limpar registro criado no teste
+    # O preview não pode gravar a revista no acervo.
     with SessionLocal() as session:
-        session.execute(delete(Magazine).where(Magazine.bib_res_id == composer.parent_work_id))
-        session.execute(delete(BibliographicResource).where(BibliographicResource.id == composer.parent_work_id))
-        session.commit()
+        assert session.scalar(select(func.count()).select_from(Magazine)) == 0
+
+
+def test_work_insert_modal_enables_partial_for_imported_chapter(clean_db):
+    from types import SimpleNamespace
+    from src.views.work_insert_modal import WorkInsertModalComposer
+    from src.services.metadata_service import ImportedMetadata, IdentifierType
+
+    config = _test_config()
+    page = SimpleNamespace(update=MagicMock(), show_dialog=MagicMock(), pop_dialog=MagicMock())
+    composer = WorkInsertModalComposer(
+        page=page,
+        config=config,
+        on_save=lambda _data: True,
+    )
+    composer.compose()
+
+    meta_chapter = ImportedMetadata(
+        identifier_type=IdentifierType.DOI,
+        raw_identifier="10.1234/cap.1",
+        normalized_identifier="10.1234/cap.1",
+        work_type="editorial_monograph",
+        values={
+            "title": "A República de Platão",
+            "is_partial": True,
+            "part_start_page": "120",
+            "part_end_page": "145",
+        },
+        authors=[{"name": "Jean-Pierre Vernant", "corporation": False}],
+        parent_work_title="História da Filosofia Antiga",
+    )
+
+    composer.apply_imported_metadata(meta_chapter)
+
+    assert composer.selected.key == "editorial_monograph"
+    assert composer.partial_enabled is True
+    assert composer.parent_work_search == "História da Filosofia Antiga"
+    assert composer._collect()["is_partial"] is True
+
+
+def test_journal_article_submission_creates_magazine(clean_db):
+    from src.controllers.work_submission_controller import WorkSubmissionController
+    from src.db.db import SessionLocal
+    from src.domains.periodicals import Magazine
+    from src.services.work_form_service import WorkFormService
+    from src.services.work_service import WorkService
+    from sqlalchemy import select
+
+    controller = WorkSubmissionController(
+        page=MagicMock(),
+        config=_test_config(),
+        service=WorkService(),
+        form_service=WorkFormService(),
+        show_message=MagicMock(),
+        close_insert_work=MagicMock(),
+    )
+    form_data = {
+        "work_type": "journal_article",
+        "title": "Artigo Importado",
+        "date_anchor": "03/2020",
+        "number": 1,
+        "journal_title": "Revista de Filosofia",
+        "publication_place": "Curitiba",
+    }
+
+    assert controller.handle_work_submission(form_data) is True
+
+    with SessionLocal() as session:
+        magazines = session.scalars(select(Magazine)).all()
+    assert [(m.title, m.publication_place) for m in magazines] == [
+        ("Revista de Filosofia", "Curitiba")
+    ]
+
+
+def test_invalid_journal_article_payload_does_not_create_magazine(clean_db):
+    from src.controllers.work_submission_controller import WorkSubmissionController
+    from src.db.db import SessionLocal
+    from src.domains.periodicals import Magazine
+    from src.services.work_form_service import WorkFormService
+    from src.services.work_service import WorkService
+    from sqlalchemy import func, select
+
+    controller = WorkSubmissionController(
+        page=MagicMock(),
+        config=_test_config(),
+        service=WorkService(),
+        form_service=WorkFormService(),
+        show_message=MagicMock(),
+        close_insert_work=MagicMock(),
+    )
+    form_data = {
+        "work_type": "journal_article",
+        "title": "Artigo Importado",
+        "date_anchor": "2020",
+        "number": 1,
+        "journal_title": "Revista Fantasma",
+        "publication_place": "Curitiba",
+    }
+
+    assert controller.handle_work_submission(form_data) is False
+
+    with SessionLocal() as session:
+        assert session.scalar(select(func.count()).select_from(Magazine)) == 0
 
 
 def test_csl_json_rich_metadata_extraction():

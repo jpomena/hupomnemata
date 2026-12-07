@@ -3,6 +3,7 @@ Integração com Google Gemini (BYOK), descoberta dinâmica de modelos, síntese
 """
 
 from collections.abc import Callable
+import hashlib
 import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,6 +41,8 @@ class NousAIService:
         self.settings_service = settings_service or SettingsService()
         self.knowledge_service = knowledge_service or KnowledgeService()
         self.preferred_model: str = "gemini-1.5-flash"
+        self._models_cache: Dict[str, List[str]] = {}
+        self._clients: Dict[Tuple[str, float], httpx.Client] = {}
 
     def get_api_key(self) -> str:
         """Recupera a chave de API do Gemini persistida nas configurações."""
@@ -56,39 +59,49 @@ class NousAIService:
         settings.gemini_api_key = api_key.strip()
         return self.settings_service.save_settings(settings)
 
-    @staticmethod
-    def _client_with_key(key: str, timeout: float) -> httpx.Client:
-        """Cria cliente autenticado sem expor a chave em URL (evita logs/proxies)."""
-        return httpx.Client(
-            timeout=timeout,
-            headers={'x-goog-api-key': key},
-        )
+    def _client_for(self, key: str, timeout: float) -> httpx.Client:
+        """Reaproveita o cliente autenticado por chave e timeout (sem chave em URL)."""
+        client_key = (hashlib.sha256(key.encode("utf-8")).hexdigest(), timeout)
+        client = self._clients.get(client_key)
+        if client is None:
+            client = httpx.Client(
+                timeout=timeout,
+                headers={'x-goog-api-key': key},
+            )
+            self._clients[client_key] = client
+        return client
 
     def discover_available_models(self, key: str) -> List[str]:
         """Consulta na API do Google quais modelos exatos estão ativos e provisionados para esta chave."""
         url = "https://generativelanguage.googleapis.com/v1beta/models"
         try:
-            with self._client_with_key(key, 12.0) as client:
-                if not hasattr(client, "get"):
-                    return []
-                res = client.get(url)
-                if res.status_code == 200:
-                    data = res.json()
-                    models = data.get("models", [])
-                    active_models = []
-                    for m in models:
-                        name = m.get("name", "")
-                        methods = m.get("supportedGenerationMethods", [])
-                        if "generateContent" in methods:
-                            clean_name = name.removeprefix("models/")
-                            active_models.append(clean_name)
-                    return active_models
+            client = self._client_for(key, 12.0)
+            if not hasattr(client, "get"):
+                return []
+            res = client.get(url)
+            if res.status_code == 200:
+                data = res.json()
+                models = data.get("models", [])
+                active_models = []
+                for m in models:
+                    name = m.get("name", "")
+                    methods = m.get("supportedGenerationMethods", [])
+                    if "generateContent" in methods:
+                        clean_name = name.removeprefix("models/")
+                        active_models.append(clean_name)
+                return active_models
         except Exception as exc:
             log_exception("NousAIService.discover_available_models", exc)
         return []
 
     def get_candidate_models(self, key: str) -> List[str]:
         """Retorna a lista priorizada de modelos disponíveis para a chave informada."""
+        # Cacheia também o fallback: rede ruim não pode rediscover a cada obra do lote.
+        cache_key = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        cached = self._models_cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
+
         discovered = self.discover_available_models(key)
         candidates: List[str] = []
 
@@ -112,7 +125,8 @@ class NousAIService:
                 "gemini-pro",
             ]
 
-        return candidates
+        self._models_cache[cache_key] = candidates
+        return list(candidates)
 
     def test_connection(self, api_key: Optional[str] = None) -> Tuple[bool, str]:
         """Testa se a chave de API fornecida consegue autenticar e responder no Gemini."""
@@ -140,34 +154,33 @@ class NousAIService:
         for model in candidates:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
-                with self._client_with_key(key, 15.0) as client:
-                    response = client.post(url, json=payload)
-                    if response.status_code == 200:
-                        self.preferred_model = model
-                        return True, f"Conexão com Google Gemini ({model}) estabelecida com sucesso!"
-                    elif response.status_code == 404:
-                        last_error = f"Modelo {model} retornou 404."
-                        continue
-                    elif response.status_code in {400, 401, 403}:
-                        try:
-                            err_data = response.json()
-                            msg = err_data.get("error", {}).get("message", "Chave de API inválida.")
-                        except Exception as exc:
-                            log_exception(
-                                "NousAIService.test_connection: erro HTTP não-JSON",
-                                exc,
-                            )
-                            msg = f"Erro de autenticação HTTP {response.status_code}"
+                response = self._client_for(key, 15.0).post(url, json=payload)
+                if response.status_code == 200:
+                    self.preferred_model = model
+                    return True, f"Conexão com Google Gemini ({model}) estabelecida com sucesso!"
+                elif response.status_code == 404:
+                    last_error = f"Modelo {model} retornou 404."
+                    continue
+                elif response.status_code in {400, 401, 403}:
+                    try:
+                        err_data = response.json()
+                        msg = err_data.get("error", {}).get("message", "Chave de API inválida.")
+                    except Exception as exc:
+                        log_exception(
+                            "NousAIService.test_connection: erro HTTP não-JSON",
+                            exc,
+                        )
+                        msg = f"Erro de autenticação HTTP {response.status_code}"
 
-                        # Se for explicitamente chave inválida, encerra imediatamente
-                        if "key not valid" in msg.lower() or "api_key_invalid" in msg.lower():
-                            return False, f"Chave de API inválida: {msg}"
+                    # Se for explicitamente chave inválida, encerra imediatamente
+                    if "key not valid" in msg.lower() or "api_key_invalid" in msg.lower():
+                        return False, f"Chave de API inválida: {msg}"
 
-                        # Se for modelo não suportado nesta região ou cota, tenta o próximo modelo
-                        last_error = f"Modelo {model}: {msg}"
-                        continue
-                    else:
-                        last_error = f"Serviço retornou status HTTP {response.status_code}."
+                    # Se for modelo não suportado nesta região ou cota, tenta o próximo modelo
+                    last_error = f"Modelo {model}: {msg}"
+                    continue
+                else:
+                    last_error = f"Serviço retornou status HTTP {response.status_code}."
             except httpx.ConnectTimeout:
                 return False, "Tempo de conexão esgotado ao contatar os servidores do Google."
             except httpx.RequestError as exc:
@@ -256,35 +269,34 @@ class NousAIService:
             for model in models_to_try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 try:
-                    with self._client_with_key(key, 30.0) as client:
-                        response = client.post(url, json=payload)
-                        if response.status_code == 200:
-                            data = response.json()
-                            candidates_data = data.get("candidates", [])
-                            if not candidates_data:
-                                continue
-                            parts = candidates_data[0].get("content", {}).get("parts", [])
-                            if not parts or "text" not in parts[0]:
-                                continue
-                            generated_text = parts[0]["text"].strip()
-                            self.preferred_model = model
-                            resource.llm_description = generated_text
-                            session.commit()
-                            success = True
-                            break
-                        elif response.status_code == 404:
-                            last_err = f"Modelo {model} retornou 404."
+                    response = self._client_for(key, 30.0).post(url, json=payload)
+                    if response.status_code == 200:
+                        data = response.json()
+                        candidates_data = data.get("candidates", [])
+                        if not candidates_data:
                             continue
-                        else:
-                            try:
-                                msg = response.json().get("error", {}).get("message", response.text)
-                            except Exception as exc:
-                                log_exception(
-                                    "NousAIService.generate_work_description: erro HTTP não-JSON",
-                                    exc,
-                                )
-                                msg = response.text
-                            return False, f"Erro da API Gemini (HTTP {response.status_code}): {msg}"
+                        parts = candidates_data[0].get("content", {}).get("parts", [])
+                        if not parts or "text" not in parts[0]:
+                            continue
+                        generated_text = parts[0]["text"].strip()
+                        self.preferred_model = model
+                        resource.llm_description = generated_text
+                        session.commit()
+                        success = True
+                        break
+                    elif response.status_code == 404:
+                        last_err = f"Modelo {model} retornou 404."
+                        continue
+                    else:
+                        try:
+                            msg = response.json().get("error", {}).get("message", response.text)
+                        except Exception as exc:
+                            log_exception(
+                                "NousAIService.generate_work_description: erro HTTP não-JSON",
+                                exc,
+                            )
+                            msg = response.text
+                        return False, f"Erro da API Gemini (HTTP {response.status_code}): {msg}"
                 except Exception as exc:
                     log_exception("NousAIService.generate_work_description", exc)
                     return False, f"Falha na comunicação: {exc}"
@@ -505,88 +517,90 @@ class NousAIService:
         for model in models_to_try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
-                with self._client_with_key(key, 30.0) as client:
-                    response = client.post(url, json=payload)
-                    if response.status_code == 200:
-                        data = response.json()
-                        candidates_data = data.get("candidates", [])
-                        if not candidates_data:
-                            continue
-                        parts = candidates_data[0].get("content", {}).get("parts", [])
-                        if not parts or "text" not in parts[0]:
-                            continue
-                        raw_json_str = parts[0]["text"].strip()
-                        # Remove possíveis fences de código ```json ... ```
-                        if raw_json_str.startswith("```"):
-                            raw_json_str = re.sub(r"^```(?:json)?\s*", "", raw_json_str)
-                            raw_json_str = re.sub(r"\s*```$", "", raw_json_str)
-
-                        extracted = json.loads(raw_json_str)
-                        if not isinstance(extracted, dict):
-                            continue
-
-                        # Validação e normalização de tipo cognitivo sugerido
-                        valid_types = {
-                            "editorial_monograph",
-                            "journal_article",
-                            "academic_monograph",
-                            "monographic_proceedings",
-                            "newspaper_article",
-                            "statute",
-                            "caselaw",
-                            "miscellaneous_digital_document",
-                        }
-                        suggested = str(extracted.get("suggested_work_type") or "").strip()
-                        if suggested in valid_types:
-                            extracted["suggested_work_type"] = suggested
-                        else:
-                            extracted["suggested_work_type"] = work_type
-
-                        extracted["work_type"] = work_type
-
-                        if not extracted.get("title"):
-                            extracted["title"] = clean_ref[:60]
-                        if not extracted.get("publication_place"):
-                            extracted["publication_place"] = "[s.l.]"
-                        if not extracted.get("publisher"):
-                            extracted["publisher"] = "[s.n.]"
-                        if not extracted.get("date_anchor"):
-                            year_match = re.search(r"\b(19\d\d|20\d\d)\b", clean_ref)
-                            extracted["date_anchor"] = year_match.group(1) if year_match else "2024"
-
-                        # Sanitização preventiva para periódicos
-                        if work_type == "journal_article" or extracted.get("suggested_work_type") == "journal_article":
-                            j_name = extracted.get("journal_title")
-                            pub_name = extracted.get("publisher")
-                            # Se o modelo colocou o periódico em publisher e não em journal_title
-                            if not j_name and pub_name and pub_name != "[s.n.]":
-                                extracted["journal_title"] = pub_name
-                                extracted["publisher"] = "[s.n.]"
-                            elif j_name and pub_name == j_name:
-                                extracted["publisher"] = "[s.n.]"
-
-                            if not extracted.get("number"):
-                                extracted["number"] = 1
-                            extracted["is_partial"] = True
-                            raw_anchor = str(extracted.get("date_anchor", "2024")).strip()
-                            if "/" not in raw_anchor and len(raw_anchor) == 4 and raw_anchor.isdigit():
-                                extracted["date_anchor"] = f"01/{raw_anchor}"
-
-                        self.preferred_model = model
-                        return True, extracted, "Metadados extraídos com sucesso pelo Nous."
-                    elif response.status_code == 404:
-                        last_err = f"Modelo {model} retornou 404."
+                response = self._client_for(key, 30.0).post(url, json=payload)
+                if response.status_code == 200:
+                    data = response.json()
+                    candidates_data = data.get("candidates", [])
+                    if not candidates_data:
                         continue
+                    parts = candidates_data[0].get("content", {}).get("parts", [])
+                    if not parts or "text" not in parts[0]:
+                        continue
+                    raw_json_str = parts[0]["text"].strip()
+                    # Remove possíveis fences de código ```json ... ```
+                    if raw_json_str.startswith("```"):
+                        raw_json_str = re.sub(r"^```(?:json)?\s*", "", raw_json_str)
+                        raw_json_str = re.sub(r"\s*```$", "", raw_json_str)
+
+                    extracted = json.loads(raw_json_str)
+                    if not isinstance(extracted, dict):
+                        continue
+
+                    # Validação e normalização de tipo cognitivo sugerido
+                    valid_types = {
+                        "editorial_monograph",
+                        "journal_article",
+                        "academic_monograph",
+                        "monographic_proceedings",
+                        "newspaper_article",
+                        "statute",
+                        "caselaw",
+                        "miscellaneous_digital_document",
+                    }
+                    suggested = str(extracted.get("suggested_work_type") or "").strip()
+                    if suggested in valid_types:
+                        extracted["suggested_work_type"] = suggested
                     else:
-                        try:
-                            msg = response.json().get("error", {}).get("message", response.text)
-                        except Exception as exc:
-                            log_exception(
-                                "NousAIService.extract_reference_metadata: erro HTTP não-JSON",
-                                exc,
-                            )
-                            msg = response.text
-                        return False, {}, f"Erro da API Gemini (HTTP {response.status_code}): {msg}"
+                        extracted["suggested_work_type"] = work_type
+
+                    extracted["work_type"] = work_type
+
+                    if not extracted.get("title"):
+                        extracted["title"] = clean_ref[:60]
+                    if not extracted.get("publication_place"):
+                        extracted["publication_place"] = "[s.l.]"
+                    if not extracted.get("publisher"):
+                        extracted["publisher"] = "[s.n.]"
+                    if not extracted.get("date_anchor"):
+                        year_match = re.search(r"\b(19\d\d|20\d\d)\b", clean_ref)
+                        if year_match:
+                            extracted["date_anchor"] = year_match.group(1)
+                        else:
+                            extracted["date_precision"] = "Data desconhecida"
+
+                    # Sanitização preventiva para periódicos
+                    if work_type == "journal_article" or extracted.get("suggested_work_type") == "journal_article":
+                        j_name = extracted.get("journal_title")
+                        pub_name = extracted.get("publisher")
+                        # Se o modelo colocou o periódico em publisher e não em journal_title
+                        if not j_name and pub_name and pub_name != "[s.n.]":
+                            extracted["journal_title"] = pub_name
+                            extracted["publisher"] = "[s.n.]"
+                        elif j_name and pub_name == j_name:
+                            extracted["publisher"] = "[s.n.]"
+
+                        if not extracted.get("number"):
+                            extracted["number"] = 1
+                        extracted["is_partial"] = True
+                        raw_anchor = str(extracted.get("date_anchor") or "").strip()
+                        if "/" not in raw_anchor and len(raw_anchor) == 4 and raw_anchor.isdigit():
+                            extracted["date_anchor"] = f"01/{raw_anchor}"
+
+                    self.preferred_model = model
+                    return True, extracted, "Metadados extraídos com sucesso pelo Nous."
+                elif response.status_code == 404:
+                    last_err = f"Modelo {model} retornou 404."
+                    continue
+                else:
+                    try:
+                        msg = response.json().get("error", {}).get("message", response.text)
+                    except Exception as exc:
+                        log_exception(
+                            "NousAIService.extract_reference_metadata: erro HTTP não-JSON",
+                            exc,
+                        )
+                        msg = response.text
+                    return False, {}, f"Erro da API Gemini (HTTP {response.status_code}): {msg}"
             except json.JSONDecodeError as exc:
                 log_exception("NousAIService.extract_reference_metadata - JSONDecodeError", exc)
                 return False, {}, f"Falha ao interpretar resposta estruturada do Nous: {exc}"

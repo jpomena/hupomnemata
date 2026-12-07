@@ -93,6 +93,33 @@ class FragmentService:
         with SessionLocal() as session:
             return FragmentRepository(session).list_fragments()
 
+    def count_fragments(self) -> int:
+        with SessionLocal() as session:
+            return FragmentRepository(session).count_fragments()
+
+    def fragment_counts_by_work(self) -> dict[int, int]:
+        with SessionLocal() as session:
+            return FragmentRepository(session).fragment_counts_by_work()
+
+    def list_fragments_for_resource(
+        self,
+        bib_res_id: int,
+    ) -> list[FragmentRecord]:
+        with SessionLocal() as session:
+            return FragmentRepository(session).list_fragments_for_resource(
+                bib_res_id
+            )
+
+    def search_fragments(
+        self,
+        query: str,
+        limit: int = 4,
+    ) -> list[FragmentRecord]:
+        with SessionLocal() as session:
+            return FragmentRepository(session).search_fragments(
+                query, limit=limit
+            )
+
     def create(self, data: Mapping[str, object]) -> int:
         payload = self._payload(data)
         with SessionLocal() as session:

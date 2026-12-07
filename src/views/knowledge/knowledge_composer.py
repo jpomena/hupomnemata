@@ -1,9 +1,10 @@
+import asyncio
 import math
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 import flet as ft
 
+from src.configs.paths import resolve_data_dir
 from src.utils.types import ViewConfig
 from src.views.ui_kit import alpha, s, serif_text, ui_text
 from src.views.knowledge.graph_template import generate_graph_html
@@ -682,12 +683,6 @@ class KnowledgeComposer:
         except Exception:
             pass
 
-    def _render_links(self, nodes: List[Dict[str, Any]], links: List[Dict[str, Any]]) -> None:
-        pass
-
-    def _render_nodes(self, nodes: List[Dict[str, Any]]) -> None:
-        pass
-
     def _handle_toggle_celestial_grid(self, _e: ft.ControlEvent) -> None:
         """Alterna a exibição da grade cartográfica de coordenadas celestes."""
         self.armillary_3d.toggle_celestial_grid()
@@ -792,28 +787,62 @@ class KnowledgeComposer:
         self._refresh_graph()
 
     def _handle_sync_mesh(self, _e: ft.ControlEvent) -> None:
-        """Sincroniza embeddings pendentes e recalcula clusters."""
+        """Sincroniza a malha fora da thread da UI, sinalizando progresso no botão."""
+        if self.sync_button.disabled:
+            return
+        self.sync_button.content.value = "Sincronizando…"
+        self.sync_button.disabled = True
         try:
-            result = self.sync_mesh()
+            self.page.update()
+        except Exception:
+            pass
+
+        async def _sync() -> None:
+            try:
+                result = await asyncio.to_thread(self.sync_mesh)
+            except Exception as err:
+                self._finish_sync_mesh(error=err)
+            else:
+                self._finish_sync_mesh(result=result)
+
+        run_task = getattr(self.page, "run_task", None) if self.page else None
+        if run_task is None:
+            try:
+                self._finish_sync_mesh(result=self.sync_mesh())
+            except Exception as err:
+                self._finish_sync_mesh(error=err)
+        else:
+            run_task(_sync)
+
+    def _finish_sync_mesh(
+        self,
+        result: Optional[Dict[str, Any]] = None,
+        error: Optional[Exception] = None,
+    ) -> None:
+        """Restaura o botão de sincronização e reporta o resultado na tela."""
+        self.sync_button.content.value = "Sincronizar"
+        self.sync_button.disabled = False
+        if self.page is None:
+            return
+        if error is not None:
+            message = f"Erro ao sincronizar malha: {error}"
+        else:
             self._refresh_graph()
-            if self.page:
-                vec_count = result.get("vectorized", 0)
-                clust_count = result.get("clusters", 0)
-                total_nodes = len(self.graph_data.get("nodes") or [])
-                if vec_count > 0:
-                    msg = f"Malha sincronizada: {vec_count} novos itens vetorizados ({total_nodes} obras ativas, {clust_count} constelações)."
-                else:
-                    msg = f"Malha atualizada: todas as {total_nodes} obras estão vetorizadas em {clust_count} constelações."
-                snack = ft.SnackBar(ft.Text(msg))
-                self.page.overlay.append(snack)
-                snack.open = True
-                self.page.update()
-        except Exception as err:
-            if self.page:
-                snack = ft.SnackBar(ft.Text(f"Erro ao sincronizar malha: {err}"))
-                self.page.overlay.append(snack)
-                snack.open = True
-                self.page.update()
+            vec_count = (result or {}).get("vectorized", 0)
+            clust_count = (result or {}).get("clusters", 0)
+            total_nodes = len(self.graph_data.get("nodes") or [])
+            if vec_count > 0:
+                message = f"Malha sincronizada: {vec_count} novos itens vetorizados ({total_nodes} obras ativas, {clust_count} constelações)."
+            else:
+                message = f"Malha atualizada: todas as {total_nodes} obras estão vetorizadas em {clust_count} constelações."
+        snack = ft.SnackBar(ft.Text(message))
+        try:
+            self.page.overlay.append(snack)
+            snack.open = True
+            self.page.update()
+        except Exception:
+            # A janela pode ter sido fechada durante a sincronização em segundo plano.
+            pass
 
     def _handle_open_browser_graph(self, _e: ft.ControlEvent) -> None:
         """Exporta e abre visualizador D3.js no navegador padrão."""
@@ -823,8 +852,8 @@ class KnowledgeComposer:
                 theme_mode=self.current_theme_mode,
                 scale=self.scale,
             )
-            export_dir = Path("data")
-            export_dir.mkdir(exist_ok=True)
+            export_dir = resolve_data_dir() / "exports"
+            export_dir.mkdir(parents=True, exist_ok=True)
             export_file = export_dir / "knowledge_mesh.html"
             export_file.write_text(html_content, encoding="utf-8")
 

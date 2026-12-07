@@ -19,6 +19,11 @@ from src.views import ui_kit as ui
 class SettingsCloudMixin:
     """Card de sincronização em nuvem e resolução de conflitos."""
 
+    def _notify_data_changed(self) -> None:
+        """Descarta caches de navegação: um pull pode ter trocado o banco."""
+        if self.on_data_changed is not None:
+            self.on_data_changed()
+
     def _format_relative_time(self, iso_str: str | None) -> str:
         """Formata timestamp UTC da nuvem em tempo relativo amigável."""
         if not iso_str:
@@ -135,6 +140,7 @@ class SettingsCloudMixin:
                         feedback_banner.visible = False
                         safe_update(status_text)
                         safe_update(feedback_banner)
+                        self._notify_data_changed()
                         if self.on_navigate:
                             self.on_navigate("settings")
                     else:
@@ -273,6 +279,7 @@ class SettingsCloudMixin:
                         status_text.value = f"Sincronizado: {res.message}"
                         status_text.color = self.config.colors["gold"]
                         feedback_banner.visible = False
+                        self._notify_data_changed()
                     elif res.status == SyncStatus.NO_CHANGES:
                         status_text.value = "Tudo atualizado. Nenhuma mutação pendente."
                         status_text.color = self.config.colors["text"]

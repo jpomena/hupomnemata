@@ -609,6 +609,62 @@ def test_sync_conflict_modal_and_relative_time(test_config):
     shown_dialogs.pop()
 
 
+def test_sync_success_invalidates_navigation_cache(test_config):
+    import asyncio
+
+    from src.services.cloud_sync_service import SyncResult, SyncStatus
+
+    invalidated = []
+    dialogs = []
+
+    def run_task(handler, *args):
+        return asyncio.run(handler(*args))
+
+    page = SimpleNamespace(
+        run_task=run_task,
+        update=lambda: None,
+        show_dialog=lambda dialog: dialogs.append(dialog),
+        pop_dialog=lambda: dialogs.pop(),
+    )
+
+    class MockSyncService:
+        def is_authenticated(self):
+            return True
+
+        def sync(self, sync_pdfs=False, force_push=False, force_pull=False):
+            return SyncResult(status=SyncStatus.SUCCESS, message="ok")
+
+    composer = SettingsComposer(
+        scale=1.0,
+        config=test_config,
+        current_theme_mode="light",
+        auto_scale=True,
+        manual_scale=1.0,
+        effective_scale=1.0,
+        on_navigate=lambda _: None,
+        on_change_theme=lambda _: None,
+        on_toggle_auto_scale=lambda _: None,
+        on_change_scale=lambda _: None,
+        on_reset_settings=lambda: None,
+        cloud_sync_service=MockSyncService(),
+        page=page,
+        on_data_changed=lambda: invalidated.append(1),
+    )
+
+    card = composer._compose_cloud_sync_card()
+    buttons_row = card.content.controls[2].controls[2]
+    buttons_row.controls[0].on_click(None)
+    assert invalidated == [1]
+
+    composer._show_conflict_modal(
+        SyncResult(status=SyncStatus.CONFLICT, message="conflito"),
+        ft.Text("Status"),
+        ft.Container(),
+    )
+    dialogs[0].actions[1].on_click(None)  # "Manter Nuvem": pull forçado
+    assert invalidated == [1, 1]
+
+
 def test_default_preferences_path_is_in_user_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv('HUPOMNEMATA_DATA_DIR', str(tmp_path / 'dados'))
     service = SettingsService()

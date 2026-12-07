@@ -77,6 +77,11 @@ _WORK_RELATIONSHIPS = tuple(
 )
 
 
+def work_models() -> tuple:
+    """Modelos concretos de obra, para buscas por colunas em SQL."""
+    return _WORK_MODELS
+
+
 def _authors_root():
     return selectinload(
         BibliographicResource.authorships

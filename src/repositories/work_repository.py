@@ -1,7 +1,7 @@
 from collections.abc import Iterable
 
-from sqlalchemy import or_, select, delete
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.orm import Session
 from sqlalchemy.sql.schema import ScalarElementColumnDefault
 
 from src.contracts import (
@@ -29,6 +29,7 @@ from src.domains import (
     PdfAnnotation,
     WorkMixin,
 )
+from src.repositories.eager_loading import root_resource_options, work_models
 from src.utils.error_log import log_exception
 from src.utils.normalizers import CoreNormalizer
 
@@ -457,36 +458,21 @@ class WorkRepository:
             for author in self.session.scalars(statement)
         ]
 
+    def count_works(self) -> int:
+        """Conta obras do Acervo sem hidratar os relacionamentos."""
+        total = self.session.scalar(
+            select(func.count()).select_from(BibliographicResource)
+        ) or 0
+        magazines = self.session.scalar(
+            select(func.count()).select_from(Magazine)
+        ) or 0
+        return total - magazines
+
     def list_works(self) -> list[BibliographicResource]:
         """Lista todas as obras cadastradas, da mais recente à mais antiga."""
         statement = (
             select(BibliographicResource)
-            .options(
-                selectinload(BibliographicResource.authorships)
-                .selectinload(Authorship.author)
-                .selectinload(Author.jurisdiction),
-                selectinload(BibliographicResource.editorial_monograph),
-                selectinload(BibliographicResource.academic_monograph),
-                selectinload(BibliographicResource.correspondence_monograph),
-                selectinload(BibliographicResource.periodical_collection),
-                selectinload(BibliographicResource.magazine),
-                selectinload(BibliographicResource.journal_article),
-                selectinload(BibliographicResource.newspaper_article),
-                selectinload(BibliographicResource.monographic_proceeding),
-                selectinload(BibliographicResource.periodical_proceeding),
-                selectinload(BibliographicResource.patent),
-                selectinload(BibliographicResource.statute),
-                selectinload(BibliographicResource.caselaw),
-                selectinload(BibliographicResource.audiovisual_document),
-                selectinload(BibliographicResource.audio_document),
-                selectinload(BibliographicResource.visual_document),
-                selectinload(BibliographicResource.three_dimensional_document),
-                selectinload(BibliographicResource.cartographic_document),
-                selectinload(BibliographicResource.musical_score),
-                selectinload(
-                    BibliographicResource.miscellaneous_digital_document
-                ),
-            )
+            .options(*root_resource_options())
             .order_by(BibliographicResource.id.desc())
         )
         works = list(self.session.scalars(statement))
@@ -514,34 +500,111 @@ class WorkRepository:
             return None
         return resource.specific_work.title
 
+    def _search_work_rows(
+        self,
+        term: str,
+        models: tuple,
+        limit: int,
+        include_partial: bool,
+    ) -> list[tuple[int, str]]:
+        rows: list[tuple[int, str]] = []
+        for model in models:
+            statement = select(model.bib_res_id, model.title)
+            if term:
+                statement = statement.where(
+                    func.casefold(model.title).contains(
+                        term, autoescape=True
+                    )
+                )
+            if not include_partial and hasattr(model, 'is_partial'):
+                statement = statement.where(model.is_partial.is_(False))
+            statement = statement.order_by(model.bib_res_id.desc()).limit(limit)
+            rows.extend(
+                (resource_id, title)
+                for resource_id, title in self.session.execute(statement)
+            )
+        rows.sort(key=lambda row: row[0], reverse=True)
+        return rows[:limit]
+
     def search_works(
         self,
         query: str,
         work_model: type[WorkMixin] | None = None,
         limit: int = 8,
         include_partial: bool = False,
-    ) -> list[BibliographicResource]:
-        """Busca obras pelo titulo para seletores relacionados."""
-        query = query.strip().casefold()
-        if not query:
+    ) -> list[tuple[int, str]]:
+        """Busca obras pelo título no banco, sem hidratar relacionamentos."""
+        term = query.strip().casefold()
+        if not term:
             return []
-        matches = []
-        for resource in self.list_works():
-            work = resource.specific_work
-            if (
-                work is not None
-                and (work_model is None or type(work) is work_model)
-                and (work_model is not None or not resource.is_magazine)
-                and (
-                    include_partial
-                    or not getattr(work, 'is_partial', False)
+        models = (work_model,) if work_model is not None else work_models()
+        if work_model is None:
+            models = tuple(model for model in models if model is not Magazine)
+        return self._search_work_rows(
+            term, models, limit, include_partial
+        )
+
+    def search_palette_works(
+        self,
+        query: str,
+        limit: int = 10,
+    ) -> list[BibliographicResource]:
+        """Carrega até ``limit`` obras para a paleta, filtrando no banco."""
+        term = query.strip()
+        models = tuple(
+            model for model in work_models() if model is not Magazine
+        )
+        matches = {
+            resource_id
+            for resource_id, _title in self._search_work_rows(
+                term.casefold(), models, limit, include_partial=True
+            )
+        }
+        if term:
+            folded = term.casefold()
+            matches.update(
+                self.session.scalars(
+                    select(Authorship.bib_res_id)
+                    .join(Author)
+                    .where(
+                        or_(
+                            func.casefold(Author.given_names).contains(
+                                folded, autoescape=True
+                            ),
+                            func.casefold(Author.last_name).contains(
+                                folded, autoescape=True
+                            ),
+                        )
+                    )
+                    .limit(limit)
                 )
-                and query in work.title.casefold()
-            ):
-                matches.append(resource)
-                if len(matches) == limit:
-                    break
-        return matches
+            )
+            for model in models:
+                matches.update(
+                    self.session.scalars(
+                        select(model.bib_res_id)
+                        .where(
+                            func.casefold(model.display_year).contains(
+                                folded, autoescape=True
+                            )
+                        )
+                        .limit(limit)
+                    )
+                )
+        if not matches:
+            return []
+        ordered = sorted(matches, reverse=True)[:limit]
+        resources = self.session.scalars(
+            select(BibliographicResource)
+            .options(*root_resource_options())
+            .where(BibliographicResource.id.in_(ordered))
+            .order_by(BibliographicResource.id.desc())
+        )
+        return [
+            resource
+            for resource in resources
+            if not resource.is_magazine
+        ]
 
     def _author_by_id(self, author_id: int) -> Author:
         author = self.session.get(Author, author_id)
@@ -549,86 +612,87 @@ class WorkRepository:
             raise ValueError('O autor selecionado não está mais disponível.')
         return author
 
-    def create_many(
-        self, payloads: Iterable[WorkCreationPayload]
-    ) -> list[BibliographicResource]:
-        return [self.create(payload) for payload in payloads]
-
     def remove_work(self, work: BibliographicResource) -> None:
-        author_ids = list(
-            self.session.scalars(
-                select(Authorship.author_id).where(
-                    Authorship.bib_res_id == work.id
-                )
-            )
-        )
-        pdf_path_to_clean = getattr(work, 'pdf_path', None)
-
         try:
-            fragment_ids = select(Fragment.id).where(
-                Fragment.bib_res_id == work.id
-            )
-            self.session.execute(
-                delete(CompilationFragment).where(
-                    CompilationFragment.fragment_id.in_(fragment_ids)
-                )
-            )
-            self.session.execute(
-                delete(Fragment).where(Fragment.bib_res_id == work.id)
-            )
-            self.session.execute(
-                delete(CompilationWork).where(
-                    CompilationWork.bib_res_id == work.id
-                )
-            )
-            self.session.execute(
-                delete(PdfAnnotation).where(
-                    PdfAnnotation.bib_res_id == work.id
-                )
-            )
-            if work.specific_work is not None:
-                self.session.delete(work.specific_work)
-            self.session.execute(
-                delete(BibliographicResource).where(
-                    BibliographicResource.id == work.id
-                )
-            )
-
-            for author_id in author_ids:
-                remaining_authorship = self.session.scalar(
-                    select(Authorship.id)
-                    .where(Authorship.author_id == author_id)
-                    .limit(1)
-                )
-                if remaining_authorship is None:
-                    self.session.execute(
-                        delete(Author).where(Author.id == author_id)
-                    )
-
-            # Verifica se o arquivo PDF associado ficou órfão e deve ser apagado
-            if pdf_path_to_clean:
-                other_using_pdf = self.session.scalar(
-                    select(BibliographicResource.id)
-                    .where(
-                        BibliographicResource.id != work.id,
-                        BibliographicResource.pdf_path == pdf_path_to_clean,
-                    )
-                    .limit(1)
-                )
-                if other_using_pdf is None:
-                    from src.services.pdf_service import PdfService
-                    try:
-                        target_file = PdfService().resolve_path(pdf_path_to_clean)
-                        if target_file.exists() and target_file.is_file():
-                            target_file.unlink()
-                    except Exception as pdf_err:
-                        log_exception("Falha ao remover arquivo PDF órfão após exclusão da obra", pdf_err)
-
+            pdf_paths = self._remove_work(work)
             self.session.commit()
         except Exception as error:
             log_exception("Falha ao excluir obra e autores órfãos", error)
             self.session.rollback()
             raise
+        self._remove_orphan_pdfs(pdf_paths)
+
+    def _remove_work(self, work: BibliographicResource) -> list[str]:
+        """Remove obra e vínculos na sessão, sem commit; devolve PDFs a limpar."""
+        work_id = work.id
+        author_ids = list(
+            self.session.scalars(
+                select(Authorship.author_id).where(
+                    Authorship.bib_res_id == work_id
+                )
+            )
+        )
+        pdf_path = getattr(work, 'pdf_path', None)
+
+        fragment_ids = select(Fragment.id).where(
+            Fragment.bib_res_id == work_id
+        )
+        self.session.execute(
+            delete(CompilationFragment).where(
+                CompilationFragment.fragment_id.in_(fragment_ids)
+            )
+        )
+        self.session.execute(
+            delete(Fragment).where(Fragment.bib_res_id == work_id)
+        )
+        self.session.execute(
+            delete(CompilationWork).where(
+                CompilationWork.bib_res_id == work_id
+            )
+        )
+        self.session.execute(
+            delete(PdfAnnotation).where(
+                PdfAnnotation.bib_res_id == work_id
+            )
+        )
+        if work.specific_work is not None:
+            self.session.delete(work.specific_work)
+        self.session.execute(
+            delete(BibliographicResource).where(
+                BibliographicResource.id == work_id
+            )
+        )
+
+        for author_id in author_ids:
+            remaining_authorship = self.session.scalar(
+                select(Authorship.id)
+                .where(Authorship.author_id == author_id)
+                .limit(1)
+            )
+            if remaining_authorship is None:
+                self.session.execute(
+                    delete(Author).where(Author.id == author_id)
+                )
+
+        return [pdf_path] if pdf_path else []
+
+    def _remove_orphan_pdfs(self, pdf_paths: Iterable[str]) -> None:
+        # O arquivo físico só é removido depois do commit: uma falha de banco
+        # não pode deixar a linha apontando para um PDF já apagado.
+        for pdf_path in dict.fromkeys(pdf_paths):
+            try:
+                still_used = self.session.scalar(
+                    select(BibliographicResource.id)
+                    .where(BibliographicResource.pdf_path == pdf_path)
+                    .limit(1)
+                )
+                if still_used is None:
+                    from src.services.pdf_service import PdfService
+                    target_file = PdfService().resolve_path(pdf_path)
+                    if target_file.exists() and target_file.is_file():
+                        target_file.unlink()
+            except Exception as pdf_err:
+                log_exception("Falha ao remover arquivo PDF órfão após exclusão da obra", pdf_err)
 
     def remove_magazine_cascade(
         self, magazine_resource: BibliographicResource
@@ -642,12 +706,19 @@ class WorkRepository:
             child_res_ids.update(self.session.scalars(stmt))
 
         deleted_count = len(child_res_ids)
-        for child_id in child_res_ids:
-            child = self.session.get(BibliographicResource, child_id)
-            if child is not None:
-                self.remove_work(child)
-
-        self.remove_work(magazine_resource)
+        try:
+            pdf_paths: list[str] = []
+            for child_id in child_res_ids:
+                child = self.session.get(BibliographicResource, child_id)
+                if child is not None:
+                    pdf_paths.extend(self._remove_work(child))
+            pdf_paths.extend(self._remove_work(magazine_resource))
+            self.session.commit()
+        except Exception as error:
+            log_exception("Falha ao excluir revista e artigos vinculados", error)
+            self.session.rollback()
+            raise
+        self._remove_orphan_pdfs(pdf_paths)
         return deleted_count
 
     def update_magazine(

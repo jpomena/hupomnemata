@@ -425,3 +425,31 @@ def test_empty_sync_marker_is_treated_as_unknown(sync_service):
     marker.write_text("", encoding="utf-8")
 
     assert sync_service._get_last_synced_sha256() is None
+
+
+def test_restore_writes_into_live_db_with_open_connection(sync_service, tmp_path, clean_db):
+    """Restore must write through the live DB, not swap the file under open handles."""
+    remote_db = tmp_path / "remote_live.db"
+    with clean_db.connect() as conn:
+        conn.exec_driver_sql(f'VACUUM INTO "{remote_db.as_posix()}"')
+    with sqlite3.connect(remote_db) as conn:
+        conn.execute("CREATE TABLE restored_marker (id INTEGER PRIMARY KEY)")
+        conn.commit()
+
+    remote_gz = tmp_path / "remote_live.db.gz"
+    with open(remote_db, "rb") as f_in, open(remote_gz, "wb") as raw_out:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0.0) as f_out:
+            shutil.copyfileobj(f_in, f_out)
+
+    # Handle de outra janela/processo (leitor de PDF) aberto no banco vivo.
+    reader = sqlite3.connect(str(sync_service.db_path))
+    try:
+        sync_service.restore_from_snapshot(remote_gz)
+        # O handle antigo segue válido e já enxerga o conteúdo restaurado.
+        assert reader.execute(
+            "SELECT name FROM sqlite_master WHERE name = 'restored_marker'"
+        ).fetchone() == ("restored_marker",)
+    finally:
+        reader.close()
+
+    assert not (sync_service.sync_dir / "temp_restored.db").exists()

@@ -23,6 +23,7 @@ from src.domains import (
     PeriodicalCollection,
     PeriodicalProceedings,
 )
+from src.repositories.eager_loading import work_models
 from src.utils.error_log import log_exception
 
 
@@ -119,23 +120,17 @@ def check_local_duplicate(
     try:
         with SessionLocal() as session:
             if identifier_type == IdentifierType.DOI:
-                # O DOI costuma constar no campo url ou additional_notes
-                resources = (
-                    session.query(BibliographicResource).all()
-                )
-                for res in resources:
-                    sw = res.specific_work
-                    if sw is None:
-                        continue
-                    doi_val = getattr(sw, "doi", "") or ""
-                    url = getattr(sw, "url", "") or ""
-                    notes = getattr(sw, "additional_notes", "") or ""
-                    if (
-                        (doi_val and clean_doi(doi_val).lower() == normalized_id.lower())
-                        or normalized_id.lower() in url.lower()
-                        or normalized_id.lower() in notes.lower()
-                    ):
-                        return res.id, getattr(sw, "title", "Obra sem título")
+                target = normalized_id.casefold()
+                # Só o campo DOI conta; varrer URL/notas hidratava o acervo.
+                for model in work_models():
+                    rows = session.execute(
+                        select(
+                            model.bib_res_id, model.title, model.doi
+                        ).where(model.doi.isnot(None))
+                    )
+                    for resource_id, title, doi_value in rows:
+                        if clean_doi(doi_value or '').casefold() == target:
+                            return resource_id, title
 
             elif identifier_type == IdentifierType.ISBN:
                 clean_target = clean_isbn(normalized_id)
@@ -362,19 +357,25 @@ def find_or_create_magazine(title: str, publication_place: str = "[s.l.]") -> tu
 
     with SessionLocal() as session:
         stmt = (
-            select(BibliographicResource.id, Magazine.title)
+            select(BibliographicResource.id, Magazine.title, Magazine.publication_place)
             .join(Magazine, Magazine.bib_res_id == BibliographicResource.id)
             .where(func.lower(Magazine.title) == func.lower(cleaned_title))
+            .order_by(BibliographicResource.id)
         )
-        row = session.execute(stmt).first()
-        if row is not None:
-            mag_id, mag_title = row[0], row[1]
-            if place != "[s.l.]":
+        # Homônimas de cidades diferentes são periódicos distintos: compara o local.
+        rows = list(session.execute(stmt))
+        for mag_id, mag_title, mag_place in rows:
+            existing = str(mag_place or "").strip()
+            if place == "[s.l.]" or existing.casefold() == place.casefold():
+                return mag_id, mag_title
+
+        for mag_id, mag_title, mag_place in rows:
+            if str(mag_place or "").strip() in ("", "[s.l.]"):
+                # Revista existente ainda sem local: completa o dado em vez de duplicar.
                 mag_obj = session.get(Magazine, mag_id)
-                if mag_obj and (not mag_obj.publication_place or mag_obj.publication_place == "[s.l.]"):
-                    mag_obj.publication_place = place
-                    session.commit()
-            return mag_id, mag_title
+                mag_obj.publication_place = place
+                session.commit()
+                return mag_id, mag_title
 
         resource = BibliographicResource()
         magazine = Magazine(
@@ -522,6 +523,7 @@ class MetadataService:
         normalized_doi: str,
     ) -> ImportedMetadata:
         csl_type = str(data.get("type", "")).lower()
+        is_book_chapter = csl_type in ("chapter", "book-chapter")
 
         # Determinação do tipo de obra no Hupomnemata
         if csl_type in ("journal-article", "article-journal"):
@@ -629,7 +631,7 @@ class MetadataService:
             journal_title = journal_title[0] if journal_title else ""
 
         journal_subtitle = ""
-        if ":" in journal_title:
+        if ":" in journal_title and not is_book_chapter:
             j_parts = journal_title.split(":", 1)
             journal_title = j_parts[0].strip()
             journal_subtitle = j_parts[1].strip()
@@ -699,6 +701,8 @@ class MetadataService:
             "url": url,
             "date_precision": "Data exata",
         }
+        if is_book_chapter:
+            values["is_partial"] = True
         if url:
             values["viewed_at"] = datetime.now().strftime("%d/%m/%Y")
         if date_anchor:
@@ -834,6 +838,7 @@ class MetadataService:
             work_type=work_type,
             values=values,
             authors=authors,
+            parent_work_title=journal_title if is_book_chapter else "",
         )
 
     # ── ISBN ───────────────────────────────────────────────────────

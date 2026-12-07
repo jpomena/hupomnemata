@@ -1,5 +1,5 @@
 from .legal_docs_formatter import LegalDocsFormatter
-from .normalizers import CoreNormalizer
+from src.utils.normalizers import CoreNormalizer
 from .digital_formatter import DigitalFormatter
 from .monograph_formatter import MonographFormatter
 from .patent_formatter import PatentFormatter

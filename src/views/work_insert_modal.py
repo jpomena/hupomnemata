@@ -276,6 +276,10 @@ class WorkInsertModalComposer(
                 )
             else:
                 data[key] = getattr(control, "value", "") or ""
+        # Campos importados que o tipo não exibe (ex.: periódico de um artigo).
+        for key in ("journal_title", "publication_place", "publication_city"):
+            if key not in data and self.stored_values.get(key):
+                data[key] = self.stored_values[key]
         data["parent_bibliographic_resource_id"] = self.parent_work_id
         return data
 
@@ -709,7 +713,9 @@ class WorkInsertModalComposer(
             import asyncio
 
             try:
-                metadata = await asyncio.to_thread(self.import_service.resolve, raw)
+                metadata = await asyncio.to_thread(
+                    self.import_service.resolve, raw, auto_provision_magazine=False
+                )
                 self._set_import_loading(False)
                 self.toggle_import_bar(False)
                 self.apply_imported_metadata(metadata)
@@ -727,7 +733,7 @@ class WorkInsertModalComposer(
             run_task(_async_search)
         else:
             try:
-                metadata = self.import_service.resolve(raw)
+                metadata = self.import_service.resolve(raw, auto_provision_magazine=False)
                 self._set_import_loading(False)
                 self.toggle_import_bar(False)
                 self.apply_imported_metadata(metadata)
@@ -873,6 +879,7 @@ class WorkInsertModalComposer(
             self.partial_enabled = (
                 target_spec.key in ALWAYS_PARTIAL_TYPES
                 or target_spec.key in MAGAZINE_PARENT_TYPES
+                or bool(metadata.values.get("is_partial"))
             )
         self.fields = {}
         self.stored_values.update(metadata.values)
@@ -883,30 +890,18 @@ class WorkInsertModalComposer(
         self.author_results = None
         self.author_pills = None
 
-        # Vinculação automática com a Revista (obra-pai)
+        # Vinculação com a Revista (obra-pai): só busca a existente; o submit cria.
         parent_id = getattr(metadata, "parent_work_id", None)
         parent_title = getattr(metadata, "parent_work_title", "")
         if not parent_id and self._parent_is_magazine():
-            j_title = metadata.values.get("journal_title")
-            if j_title:
-                try:
-                    from src.services.metadata_service import find_or_create_magazine
-
-                    pub_place = str(
-                        metadata.values.get("publication_city")
-                        or metadata.values.get("publication_place")
-                        or "[s.l.]"
-                    )
-                    parent_id, parent_title = find_or_create_magazine(str(j_title), pub_place)
-                except Exception:
-                    pass
+            parent_title = str(metadata.values.get("journal_title") or "").strip()
 
         if parent_id:
             self.parent_work_id = parent_id
             self.parent_work_search = parent_title or str(metadata.values.get("journal_title", ""))
             self._clear_error(PARENT_KEY)
         else:
-            self.parent_work_search = ""
+            self.parent_work_search = parent_title
             self.parent_work_id = None
 
         self.parent_work_field = None

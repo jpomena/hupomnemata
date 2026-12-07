@@ -6,9 +6,11 @@ tanto a fachada ``WorksComposer`` quanto ``works_table``, ``works_toolbar`` e
 """
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from src.domains import BibliographicResource
+from src.utils.abnt import ABNTUtils
 
 TYPE_ICONS = {
     "Livros em geral": ("book-open", "solid"),
@@ -51,33 +53,25 @@ COLUMNS = [
 class AcervoContext:
     """Dados de apoio vindos do controller (fragmentos e compilações por obra)."""
 
-    fragments_by_work: dict[int, list[dict]] = field(default_factory=dict)
+    fragment_counts: dict[int, int] = field(default_factory=dict)
     compilations_by_work: dict[int, list[tuple[int, str]]] = field(
         default_factory=dict
     )
     compilations: list[tuple[int, str]] = field(default_factory=list)
+    get_fragments: Callable[[int], list[dict]] | None = None
+
+    def fragments_for(self, work_id: int) -> list[dict]:
+        """Fragmentos da obra, carregados só quando o inspetor precisa deles."""
+        if self.get_fragments is not None:
+            return self.get_fragments(work_id)
+        return []
 
 
 def author_names(resource: BibliographicResource) -> str:
     """Nomes de autoria como o usuário cadastrou (pessoas e entidades)."""
-    names: list[str] = []
-    for author in getattr(resource, "authors", None) or []:
-        if getattr(author, "corporation", False):
-            legal = (author.given_names or author.last_name or "").strip()
-            jurisdiction = getattr(author, "jurisdiction", None)
-            if jurisdiction is not None:
-                place = (
-                    jurisdiction.given_names or jurisdiction.last_name or ""
-                ).strip()
-                if place and place != legal:
-                    legal = f"{place}. {legal}" if legal else place
-            if legal:
-                names.append(legal)
-            continue
-        full = f"{author.given_names or ''} {author.last_name or ''}".strip()
-        if full:
-            names.append(full)
-    return ", ".join(names)
+    return ABNTUtils.author_names(
+        getattr(resource, "authors", None) or []
+    )
 
 
 def format_date(value) -> str:

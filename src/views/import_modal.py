@@ -310,7 +310,9 @@ class ImportModalDialog:
         async def _async_search():
             import asyncio
             try:
-                metadata = await asyncio.to_thread(self.service.resolve, raw)
+                metadata = await asyncio.to_thread(
+                    self.service.resolve, raw, auto_provision_magazine=False
+                )
                 self._set_loading(False)
                 self.close()
                 self.on_success(metadata)
@@ -329,7 +331,7 @@ class ImportModalDialog:
         else:
             # Fallback em ambientes de teste onde page é mock
             try:
-                metadata = self.service.resolve(raw)
+                metadata = self.service.resolve(raw, auto_provision_magazine=False)
                 self._set_loading(False)
                 self.close()
                 self.on_success(metadata)

@@ -10,6 +10,8 @@ from sqlalchemy.orm import selectinload
 
 from src.db.db import SessionLocal
 from src.domains.core_domain import BibliographicResource
+from src.domains.knowledge import KnowledgeEmbedding
+from src.domains.periodicals import Magazine
 from src.repositories.eager_loading import root_resource_options
 from src.repositories.knowledge_repository import (
     KnowledgeRepository,
@@ -49,6 +51,7 @@ class KnowledgeService:
         self,
         work: BibliographicResource,
         repo: KnowledgeRepository,
+        embeddings: dict[tuple[str, int], KnowledgeEmbedding] | None = None,
     ) -> tuple[np.ndarray, str]:
         """Calcula o vetor semântico composto da obra ponderado com a essência de seus fragmentos."""
         sw = work.specific_work
@@ -65,7 +68,10 @@ class KnowledgeService:
             f_text = (frag.excerpt or '').strip()
             if not f_text:
                 continue
-            f_emb = repo.get_embedding('fragment', frag.id)
+            if embeddings is not None:
+                f_emb = embeddings.get(('fragment', frag.id))
+            else:
+                f_emb = repo.get_embedding('fragment', frag.id)
             if f_emb:
                 frag_vecs.append(bytes_to_vector(f_emb.vector))
             else:
@@ -89,16 +95,18 @@ class KnowledgeService:
         """Vetoriza de forma incremental todos os fragmentos e obras elegíveis (não-revistas)."""
         with SessionLocal() as session:
             repo = KnowledgeRepository(session)
+            embeddings = repo.get_embedding_map()
 
-            # Purga quaisquer embeddings antigos de obras que sejam Revista
-            for emb in repo.list_embeddings('work'):
-                w = session.get(BibliographicResource, emb.entity_id)
-                if w and is_magazine_resource(w):
-                    repo.delete_embedding('work', emb.entity_id)
+            # Purga embeddings antigos de obras que sejam Revista, em uma única consulta
+            magazine_ids = set(session.scalars(select(Magazine.bib_res_id)))
+            for entity_type, entity_id in list(embeddings):
+                if entity_type == 'work' and entity_id in magazine_ids:
+                    repo.delete_embedding('work', entity_id)
+                    embeddings.pop(('work', entity_id), None)
 
-            unvectorized_frags = repo.get_unvectorized_fragments()
-            unvectorized_works = repo.get_unvectorized_works()
-            count = 0
+            unvectorized_frags = repo.get_unvectorized_fragments(embeddings)
+            unvectorized_works = repo.get_unvectorized_works(embeddings)
+            entries: list[tuple[str, int, str, bytes]] = []
 
             # 1. Vetoriza fragmentos
             for frag in unvectorized_frags:
@@ -106,29 +114,26 @@ class KnowledgeService:
                 if not text:
                     continue
                 vec = self.engine_manager.engine.encode(text)
-                repo.save_embedding(
-                    entity_type='fragment',
-                    entity_id=frag.id,
-                    text_hash=compute_text_hash(text),
-                    vector_bytes=vector_to_bytes(vec),
-                )
-                count += 1
+                entries.append((
+                    'fragment',
+                    frag.id,
+                    compute_text_hash(text),
+                    vector_to_bytes(vec),
+                ))
 
             # 2. Vetoriza obras elegíveis com vetor composto
             for work in unvectorized_works:
-                if is_magazine_resource(work):
-                    continue
-                comp_vec, signature = self.compute_work_composite_vector(work, repo)
-                repo.save_embedding(
-                    entity_type='work',
-                    entity_id=work.id,
-                    text_hash=compute_text_hash(signature),
-                    vector_bytes=vector_to_bytes(comp_vec),
-                )
-                count += 1
+                comp_vec, signature = self.compute_work_composite_vector(work, repo, embeddings)
+                entries.append((
+                    'work',
+                    work.id,
+                    compute_text_hash(signature),
+                    vector_to_bytes(comp_vec),
+                ))
 
+            repo.save_embeddings(entries, embeddings)
             session.commit()
-            return count
+            return len(entries)
 
     def revectorize_work(self, work_id: int) -> bool:
         """Re-vetoriza uma obra após atualização de sua síntese conceitual ou fragmentos."""

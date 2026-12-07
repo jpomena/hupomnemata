@@ -30,11 +30,20 @@ def _is_file_backed(engine: Engine) -> bool:
     return bool(database) and database != ':memory:'
 
 
+def _sqlite_casefold(value: Any) -> Any:
+    """Dobra maiúsculas e acentos para buscas SQL no SQLite."""
+    return value.casefold() if isinstance(value, str) else value
+
+
 def apply_connection_pragmas(
     dbapi_connection: Any,
     file_backed: bool,
 ) -> None:
     """Aplica os PRAGMAs canônicos a uma conexão DBAPI recém-aberta."""
+    # O ``lower()`` do SQLite só cobre ASCII; esta função alcança acentos.
+    dbapi_connection.create_function(
+        'casefold', 1, _sqlite_casefold, deterministic=True
+    )
     cursor = dbapi_connection.cursor()
     try:
         # O timeout vem antes de qualquer tentativa de lock (WAL incluso).

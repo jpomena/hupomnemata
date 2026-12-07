@@ -90,6 +90,29 @@ class KnowledgeRepository:
         self.session.flush()
         return embedding
 
+    def save_embeddings(
+        self,
+        entries: list[tuple[str, int, str, bytes]],
+        embeddings: dict[tuple[str, int], KnowledgeEmbedding] | None = None,
+    ) -> None:
+        """Grava um lote de embeddings reaproveitando o mapa carregado, com um único flush."""
+        existing = self.get_embedding_map() if embeddings is None else embeddings
+        for entity_type, entity_id, text_hash, vector_bytes in entries:
+            embedding = existing.get((entity_type, entity_id))
+            if embedding is None:
+                embedding = KnowledgeEmbedding(
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    text_hash=text_hash,
+                    vector=vector_bytes,
+                )
+                self.session.add(embedding)
+                existing[(entity_type, entity_id)] = embedding
+            else:
+                embedding.text_hash = text_hash
+                embedding.vector = vector_bytes
+        self.session.flush()
+
     def list_embeddings(
         self,
         entity_type: str | None = None,
@@ -108,8 +131,19 @@ class KnowledgeRepository:
         self.session.flush()
         return result.rowcount > 0
 
-    def get_unvectorized_fragments(self) -> list[Fragment]:
-        """Retorna fragmentos que ainda não possuem embedding ou cujo texto foi alterado."""
+    def get_embedding_map(self) -> dict[tuple[str, int], KnowledgeEmbedding]:
+        """Carrega todos os embeddings em uma consulta, indexados por ``(tipo, id)``."""
+        return {
+            (embedding.entity_type, embedding.entity_id): embedding
+            for embedding in self.list_embeddings()
+        }
+
+    def get_unvectorized_fragments(
+        self,
+        embeddings: dict[tuple[str, int], KnowledgeEmbedding] | None = None,
+    ) -> list[Fragment]:
+        """Retorna fragmentos sem embedding ou com texto alterado, comparando em memória."""
+        embeddings = self.get_embedding_map() if embeddings is None else embeddings
         fragments = list(self.session.scalars(select(Fragment)).all())
         unvectorized: list[Fragment] = []
         for frag in fragments:
@@ -117,13 +151,17 @@ class KnowledgeRepository:
             if not text:
                 continue
             current_hash = compute_text_hash(text)
-            embedding = self.get_embedding('fragment', frag.id)
+            embedding = embeddings.get(('fragment', frag.id))
             if embedding is None or embedding.text_hash != current_hash:
                 unvectorized.append(frag)
         return unvectorized
 
-    def get_unvectorized_works(self) -> list[BibliographicResource]:
-        """Retorna obras elegíveis (não-revistas) que ainda não possuem embedding ou foram alteradas."""
+    def get_unvectorized_works(
+        self,
+        embeddings: dict[tuple[str, int], KnowledgeEmbedding] | None = None,
+    ) -> list[BibliographicResource]:
+        """Retorna obras elegíveis (não-revistas) sem embedding ou alteradas, sem consulta por linha."""
+        embeddings = self.get_embedding_map() if embeddings is None else embeddings
         resources = list(self.session.scalars(select(BibliographicResource)).all())
         unvectorized: list[BibliographicResource] = []
         for resource in resources:
@@ -136,7 +174,7 @@ class KnowledgeRepository:
             if not composite_signature.strip('|'):
                 continue
             current_hash = compute_text_hash(composite_signature)
-            embedding = self.get_embedding('work', resource.id)
+            embedding = embeddings.get(('work', resource.id))
             if embedding is None or embedding.text_hash != current_hash:
                 unvectorized.append(resource)
         return unvectorized

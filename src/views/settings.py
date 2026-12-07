@@ -36,6 +36,7 @@ class SettingsComposer(
         on_reset_settings: Callable[[], None],
         cloud_sync_service: Any = None,
         page: ft.Page | None = None,
+        on_data_changed: Callable[[], None] | None = None,
     ) -> None:
         self.scale = scale
         self.config = config
@@ -50,6 +51,7 @@ class SettingsComposer(
         self.on_reset_settings = on_reset_settings
         self.cloud_sync_service = cloud_sync_service or CloudSyncService()
         self.page = page
+        self.on_data_changed = on_data_changed
 
         self.settings_texts = self.config.texts.get("settings", {})
         self.scale_value_text: ft.Text | None = None

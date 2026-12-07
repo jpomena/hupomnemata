@@ -1,8 +1,13 @@
 from pathlib import Path
+from unittest.mock import patch
+
 import pytest
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from src.db.db import SessionLocal
 from src.domains import BibliographicResource, EditorialMonograph
+from src.repositories.work_repository import WorkRepository
 from src.services.pdf_service import PdfService
 
 
@@ -52,6 +57,15 @@ def test_resource():
                 session.delete(res.editorial_monograph)
             session.delete(res)
             session.commit()
+
+
+def test_extract_page_count_sem_pypdf(dummy_pdf: Path):
+    """Contagem de páginas usa pymupdf; pypdf não é dependência de produção."""
+    requirements = (
+        Path(__file__).resolve().parents[1] / 'requirements.txt'
+    ).read_text(encoding='utf-8')
+    assert 'pypdf' not in requirements
+    assert PdfService.extract_page_count(dummy_pdf) == 2
 
 
 def test_attach_and_detach_pdf(tmp_path: Path, dummy_pdf: Path, test_resource: int):
@@ -1426,3 +1440,79 @@ def test_resolve_path_supports_legacy_project_relative_paths(tmp_path):
     )
 
     assert service.resolve_path('data/storage/pdfs/antigo.pdf') == legacy
+
+
+def _commit_failure() -> OperationalError:
+    return OperationalError('COMMIT', {}, RuntimeError('disco cheio'))
+
+
+def _write_pdf(path: Path, text: str) -> Path:
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=300)
+    page.insert_text((20, 50), text)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_attach_pdf_keeps_old_file_when_commit_fails(
+    tmp_path: Path, dummy_pdf: Path, test_resource: int
+):
+    service = PdfService(storage_dir=tmp_path / 'storage')
+    old_info = service.attach_pdf(test_resource, dummy_pdf)
+    old_path = Path(old_info['pdf_absolute_path'])
+
+    replacement = _write_pdf(tmp_path / 'replacement.pdf', 'Segunda versao')
+
+    with patch.object(Session, 'commit', side_effect=_commit_failure()):
+        with pytest.raises(OperationalError):
+            service.attach_pdf(test_resource, replacement)
+
+    # O vínculo antigo continua íntegro e a cópia nova não ficou órfã.
+    assert old_path.exists()
+    assert service.get_pdf_info(test_resource)['pdf_absolute_path'] == str(old_path)
+    assert {p.name for p in service.storage_dir.iterdir()} == {old_path.name}
+
+    # Reanexar o mesmo conteúdo grava no próprio arquivo: a falha não pode apagá-lo.
+    with patch.object(Session, 'commit', side_effect=_commit_failure()):
+        with pytest.raises(OperationalError):
+            service.attach_pdf(test_resource, dummy_pdf)
+
+    assert old_path.exists()
+    assert service.get_pdf_info(test_resource) is not None
+
+
+def test_detach_pdf_keeps_file_when_commit_fails(
+    tmp_path: Path, dummy_pdf: Path, test_resource: int
+):
+    service = PdfService(storage_dir=tmp_path / 'storage')
+    info = service.attach_pdf(test_resource, dummy_pdf)
+    pdf_path = Path(info['pdf_absolute_path'])
+
+    with patch.object(Session, 'commit', side_effect=_commit_failure()):
+        with pytest.raises(OperationalError):
+            service.detach_pdf(test_resource, delete_file=True)
+
+    assert pdf_path.exists()
+    assert service.get_pdf_info(test_resource) is not None
+
+
+def test_remove_work_keeps_pdf_when_commit_fails(
+    tmp_path: Path, dummy_pdf: Path, test_resource: int
+):
+    service = PdfService(storage_dir=tmp_path / 'storage')
+    info = service.attach_pdf(test_resource, dummy_pdf)
+    pdf_path = Path(info['pdf_absolute_path'])
+
+    with SessionLocal() as session:
+        repo = WorkRepository(session)
+        resource = session.get(BibliographicResource, test_resource)
+        with patch.object(Session, 'commit', side_effect=_commit_failure()):
+            with pytest.raises(OperationalError):
+                repo.remove_work(resource)
+
+    assert pdf_path.exists()
+    with SessionLocal() as session:
+        assert session.get(BibliographicResource, test_resource) is not None

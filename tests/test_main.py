@@ -494,6 +494,26 @@ def test_submission_rejects_empty_required_fields_and_missing_parent():
     assert 'Obra-pai' in missing
 
 
+def test_submission_rejects_zero_placeholders_in_numeric_fields():
+    academic = WorkSubmissionController._missing_required_fields({
+        'work_type': 'academic_monograph',
+        'title': 'Tese sem páginas',
+        'page_quantity': 0,
+        'defense_year': 0,
+        'date_precision': 'Data desconhecida',
+    })
+    assert 'Quantidade de páginas' in academic
+    assert 'Ano de defesa' in academic
+
+    proceedings = WorkSubmissionController._missing_required_fields({
+        'work_type': 'monographic_proceedings',
+        'title': 'Anais sem ano',
+        'event_year': 0,
+        'date_precision': 'Data desconhecida',
+    })
+    assert 'Ano do evento' in proceedings
+
+
 def test_magazine_form_has_only_name_and_publication_place():
     magazine_spec = next(
         spec for spec in ALL_WORK_TYPES if spec.key == 'magazine'
@@ -1004,7 +1024,7 @@ def test_acervo_nesting_uses_parent_id_without_lazy_loading():
 
     composer = object.__new__(WorksComposer)
     composer.works = resources
-    composer.context = SimpleNamespace(fragments_by_work={}, compilations_by_work={})
+    composer.context = SimpleNamespace(fragment_counts={}, compilations_by_work={})
     composer.query = ''
     composer.type_filter = None
     composer.compilation_filter = None
@@ -1074,7 +1094,7 @@ def test_acervo_search_filter_sort_and_keyboard():
         format_reference=lambda _resource: None,
         on_copy_reference=lambda _reference: None,
         on_delete_work=lambda _resource: None,
-        context=AcervoContext(fragments_by_work={1: [{'id': 9}]}),
+        context=AcervoContext(fragment_counts={1: 1}),
     )
     composer.compose()
     composer._refresh = lambda: None

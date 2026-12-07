@@ -27,6 +27,7 @@ from src.services import (
     resolve_effective_theme,
 )
 from src.utils.normalizers import CoreNormalizer
+from src.utils.abnt import ABNTUtils
 from src.views.core_composer import CoreComposer
 from src.views.sidebar import SidebarData
 from src.views.works import AcervoContext
@@ -115,6 +116,7 @@ class CoreController(
             form_service=self.form_service,
             show_message=self.show_message,
             close_insert_work=self.close_insert_work,
+            on_data_changed=self._invalidate_navigation_cache,
         )
 
     def start(self) -> None:
@@ -218,61 +220,72 @@ class CoreController(
 
     # ── dados do shell ─────────────────────────────────────
 
+    def _invalidate_navigation_cache(self) -> None:
+        """Descarta as contagens em cache após qualquer escrita."""
+        self._sidebar_cache = None
+        self._acervo_cache = None
+
     def sidebar_data(self) -> SidebarData:
+        cached = getattr(self, "_sidebar_cache", None)
+        if cached is not None:
+            return cached
         try:
-            works = sum(
-                1 for r in self.service.list_works()
-                if not getattr(r, "is_magazine", False)
-            )
-            fragments = len(self.fragment_service.list_fragments())
-            compilations = [
-                (record["id"], record["name"])
-                for record in self.compilation_service.list_compilations()
-            ]
+            works = self.service.count_works()
+            fragments = self.fragment_service.count_fragments()
+            compilations = self.compilation_service.list_summaries()
         except Exception as error:
             log_exception("CoreController.sidebar_data", error)
             return SidebarData()
-        return SidebarData(works=works, fragments=fragments, compilations=compilations)
+        data = SidebarData(
+            works=works,
+            fragments=fragments,
+            compilations=compilations,
+        )
+        self._sidebar_cache = data
+        return data
 
     def palette_search(self, query: str) -> dict:
-        query = (query or "").strip().lower()
+        query = (query or "").strip()
         works = []
-        for resource in self.service.list_works():
-            if getattr(resource, "is_magazine", False):
-                continue
+        for resource in self.service.search_palette_works(
+            query, limit=10 if query else 4
+        ):
             work = resource.specific_work
             if work is None:
                 continue
-            authors = ", ".join(
-                (author.corporation if isinstance(author.corporation, str) else None)
-                or " ".join(filter(None, [author.given_names, author.last_name]))
-                for author in (getattr(work, "authors", None) or [])
+            authors = ABNTUtils.author_names(
+                getattr(work, "authors", None) or []
             )
-            haystack = f"{work.title} {authors} {getattr(work, 'display_year', '')}".lower()
-            if not query or query in haystack:
-                works.append((resource.id, work.title, authors or "Sem autoria", "book"))
+            works.append((resource.id, work.title, authors or "Sem autoria", "book"))
         fragments = []
         if query:
-            for record in self.fragment_service.list_fragments():
-                if query in str(record.get("excerpt", "")).lower():
-                    fragments.append((record["id"], record["excerpt"], record["work_title"]))
-        works.sort(key=lambda item: -item[0])
+            for record in self.fragment_service.search_fragments(query, limit=4):
+                fragments.append((record["id"], record["excerpt"], record["work_title"]))
         return {"works": works, "fragments": fragments}
 
     def acervo_context(self) -> AcervoContext:
-        fragments_by_work: dict[int, list[dict]] = {}
-        compilations_by_work: dict[int, list[tuple[int, str]]] = {}
-        compilations: list[tuple[int, str]] = []
+        cached = getattr(self, "_acervo_cache", None)
+        if cached is not None:
+            return cached
         try:
-            for record in self.fragment_service.list_fragments():
-                fragments_by_work.setdefault(record["bib_res_id"], []).append(record)
-            for record in self.compilation_service.list_compilations():
-                compilations.append((record["id"], record["name"]))
-                for work in record.get("works", []):
-                    compilations_by_work.setdefault(work["id"], []).append((record["id"], record["name"]))
+            fragment_counts = (
+                self.fragment_service.fragment_counts_by_work()
+            )
+            compilations = self.compilation_service.list_summaries()
+            compilations_by_work = (
+                self.compilation_service.list_work_links()
+            )
         except Exception as error:
             log_exception("Falha ao montar o contexto do Acervo", error)
-        return AcervoContext(fragments_by_work=fragments_by_work, compilations_by_work=compilations_by_work, compilations=compilations)
+            return AcervoContext()
+        context = AcervoContext(
+            fragment_counts=fragment_counts,
+            compilations_by_work=compilations_by_work,
+            compilations=compilations,
+            get_fragments=self.fragment_service.list_fragments_for_resource,
+        )
+        self._acervo_cache = context
+        return context
 
     def dashboard_data(self) -> dict:
         """Dados reais da tela Início: obras, fragmentos e compilações."""
@@ -286,15 +299,8 @@ class CoreController(
                 work = resource.specific_work
                 if work is None:
                     continue
-                authors = ", ".join(
-                    name
-                    for name in (
-                        author.given_names
-                        if author.corporation
-                        else " ".join(filter(None, (author.given_names, author.last_name)))
-                        for author in (getattr(resource, "authors", None) or [])
-                    )
-                    if name
+                authors = ABNTUtils.author_names(
+                    getattr(resource, "authors", None) or []
                 )
                 data["works"].append({
                     "id": resource.id,
@@ -444,6 +450,7 @@ class CoreController(
             on_reverse_import=self.open_reverse_import,
             on_update_magazine=self.update_magazine,
             on_delete_magazine=self.delete_magazine_cascade,
+            on_data_changed=self._invalidate_navigation_cache,
         )
 
     def build_application(self) -> None:
